@@ -6,10 +6,10 @@ import pytest
 from typing import List, Dict, Any
 
 # Import all implemented functions
-from backend.analytics.statistics import compute_descriptive_stats, compute_correlation
-from backend.analytics.trends import compute_trend, compute_forecast
-from backend.analytics.outliers import detect_outliers_iqr, detect_outliers_zscore
-from backend.analytics.chart_config import generate_chart_config
+from analytics.statistics import compute_descriptive_stats, compute_correlation
+from analytics.trends import compute_trend, compute_forecast
+from analytics.outliers import detect_outliers_iqr, detect_outliers_zscore
+from analytics.chart_config import generate_chart_config
 
 
 # Sample test data
