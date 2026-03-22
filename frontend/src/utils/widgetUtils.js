@@ -235,6 +235,24 @@ export const validateWidgetData = (data, widgetType) => {
       }
       break;
 
+    case "chart":
+      if (!data.data || !Array.isArray(data.data)) {
+        result.isValid = false;
+        result.errors.push("Chart widget requires data array (Plotly traces)");
+      }
+
+      if (!data.layout || typeof data.layout !== "object") {
+        result.isValid = false;
+        result.errors.push("Chart widget requires layout object");
+      }
+
+      // Check if we have fallback data in case chart rendering fails
+      if (!data.fallback_table || !Array.isArray(data.fallback_table)) {
+        // This is a warning, not an error - chart can still render without fallback
+        console.warn("Chart widget missing fallback_table data");
+      }
+      break;
+
     case "aggregation":
       if (!data.value && data.value !== 0) {
         result.isValid = false;
@@ -350,11 +368,15 @@ export const shouldReplaceWidget = (
     });
 
     // If transitioning from a simpler widget type (like aggregation)
-    // to a more detailed one (like table), allow the replacement
+    // to a more detailed one (like table or chart), allow the replacement
     if (
-      (existingWidget.type === "aggregation" && newWidget.type === "table") ||
+      (existingWidget.type === "aggregation" &&
+        ["table", "chart"].includes(newWidget.type)) ||
       (existingWidget.type === "text" &&
-        ["table", "aggregation", "comparison"].includes(newWidget.type))
+        ["table", "aggregation", "comparison", "chart"].includes(
+          newWidget.type,
+        )) ||
+      (existingWidget.type === "table" && newWidget.type === "chart")
     ) {
       console.log("[DEBUG] Allowing transition to more detailed widget");
       return true;
@@ -377,10 +399,45 @@ export const shouldReplaceWidget = (
   return result;
 };
 
+/**
+ * Check if data is likely to be chart data
+ *
+ * @param {Array|Object} data - The data to check
+ * @returns {boolean} - True if data appears to be chart data
+ */
+export const isChartData = (data) => {
+  if (!data || typeof data !== "object") {
+    return false;
+  }
+
+  // Check for Plotly-specific structure
+  if (data.plotly || data.chart_type) {
+    return true;
+  }
+
+  // Check for data and layout properties (Plotly format)
+  if (
+    data.data &&
+    Array.isArray(data.data) &&
+    data.layout &&
+    typeof data.layout === "object"
+  ) {
+    return true;
+  }
+
+  // Check for type: "chart" property
+  if (data.type === "chart") {
+    return true;
+  }
+
+  return false;
+};
+
 export default {
   isTabularData,
   isAggregationData,
   isComparisonData,
+  isChartData,
   normalizeTabularData,
   formatValue,
   validateWidgetData,

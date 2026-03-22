@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { sendQuery } from "../../services/api";
+import { sendQuery, analyzeQuery } from "../../services/api";
 
 /**
  * Custom hook for sending messages to the API
@@ -74,9 +74,15 @@ const useSendMessage = ({
         // Add a timestamp to force new requests for similar queries
         const timestamp = new Date().getTime();
 
-        // Send the query to the API with widget transition information and force a fresh request
-        console.log(`[DEBUG] Making API request with timestamp: ${timestamp}`);
-        const response = await sendQuery(query, {
+        // Determine if this is an analytics query that should use the analyze endpoint
+        const isAnalyticsQuery =
+          options.isAnalyticsQuery ||
+          /\b(chart|trend|correlation|statistics|forecast|outlier|analyze)\b/i.test(
+            query,
+          );
+
+        // Common request options
+        const requestOptions = {
           additionalData: {
             ...(options.additionalData || {}),
             _timestamp: timestamp, // Add timestamp to force cache busting
@@ -87,7 +93,17 @@ const useSendMessage = ({
           },
           previousWidgetType: previousWidgetType, // Pass current widget type for transition tracking
           forceRefresh: true, // Add flag to indicate this should be a fresh request
-        });
+        };
+
+        // Send the query to the appropriate API endpoint
+        console.log(`[DEBUG] Making API request with timestamp: ${timestamp}`);
+        console.log(
+          `[DEBUG] Using ${isAnalyticsQuery ? "analyze" : "query"} endpoint`,
+        );
+
+        const response = isAnalyticsQuery
+          ? await analyzeQuery(query, options.context || {}, requestOptions)
+          : await sendQuery(query, requestOptions);
 
         console.log(`[DEBUG] Received response from server:`, response);
 
@@ -125,7 +141,7 @@ const useSendMessage = ({
             JSON.stringify(response, null, 2),
           );
 
-          // If it's a table widget, log more details
+          // Log widget-specific details
           if (response.answer.metadata?.widgetType === "table") {
             console.log("📊 TABLE WIDGET DATA STRUCTURE:");
             console.log("- Has columns:", !!response.answer.data?.columns);
@@ -142,6 +158,23 @@ const useSendMessage = ({
             console.log(
               "- First row:",
               response.answer.data?.rows?.[0] || "none",
+            );
+          } else if (response.answer.metadata?.widgetType === "chart") {
+            console.log("📈 CHART WIDGET DATA STRUCTURE:");
+            console.log("- Has data array:", !!response.answer.data?.data);
+            console.log("- Has layout:", !!response.answer.data?.layout);
+            console.log("- Has title:", !!response.answer.data?.title);
+            console.log(
+              "- Has fallback table:",
+              !!response.answer.data?.fallback_table,
+            );
+            console.log(
+              "- Data traces count:",
+              response.answer.data?.data?.length || 0,
+            );
+            console.log(
+              "- First trace type:",
+              response.answer.data?.data?.[0]?.type || "none",
             );
           }
 
@@ -273,8 +306,29 @@ const useSendMessage = ({
     setLastWidgetType(null);
   }, []);
 
+  /**
+   * Send an analytics query to the backend
+   *
+   * @param {string} query - User query to send
+   * @param {Object} context - Optional context data
+   * @param {Object} options - Additional options
+   * @returns {Promise<Object>} Response data
+   */
+  const sendAnalyticsQuery = useCallback(
+    async (query, context = {}, options = {}) => {
+      // Use the main sendMessage function with analytics flag
+      return sendMessage(query, {
+        ...options,
+        isAnalyticsQuery: true,
+        context,
+      });
+    },
+    [sendMessage],
+  );
+
   return {
     sendMessage,
+    sendAnalyticsQuery,
     isLoading,
     error,
     clearError,

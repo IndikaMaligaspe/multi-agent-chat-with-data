@@ -1,0 +1,92 @@
+.chart-widget {
+  width: 100%;
+  margin: 1rem 0;
+  border-radius: 8px;
+  background-color: #ffffff;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  overflow: hidden;
+}
+
+.chart-widget-header {
+  padding: 1rem;
+  border-bottom: 1px solid #eaeaea;
+}
+
+.chart-widget-header h3 {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: #333;
+}
+
+.chart-container {
+  padding: 0.5rem;
+  width: 100%;
+  position: relative;
+}
+
+/* Ensure the Plotly chart is responsive */
+.chart-container .js-plotly-plot {
+  width: 100% !important;
+}
+
+/* Error states */
+.chart-error-message {
+  color: #d32f2f;
+  font-size: 0.9rem;
+  padding: 0.5rem 1rem;
+  background-color: #ffebee;
+  border-radius: 4px;
+  margin: 0.5rem 0;
+}
+
+.chart-error-content {
+  padding: 2rem;
+  text-align: center;
+  color: #666;
+  font-style: italic;
+}
+
+.chart-fallback {
+  border: 1px solid #eaeaea;
+}
+
+/* Responsive adjustments */
+@media (max-width: 768px) {
+  .chart-widget {
+    margin: 0.5rem 0;
+  }
+
+  .chart-container {
+    padding: 0.25rem;
+  }
+}
+
+/* Dark mode support */
+@media (prefers-color-scheme: dark) {
+  .chart-widget {
+    background-color: #1e1e1e;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+  }
+
+  .chart-widget-header {
+    border-bottom: 1px solid #333;
+  }
+
+  .chart-widget-header h3 {
+    color: #e0e0e0;
+  }
+
+  .chart-error-message {
+    background-color: rgba(211, 47, 47, 0.1);
+    color: #ff6b6b;
+  }
+
+  .chart-error-content {
+    color: #aaa;
+  }
+
+  .chart-fallback {
+    border: 1px solid #333;
+  }
+}

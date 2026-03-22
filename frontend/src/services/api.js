@@ -204,6 +204,48 @@ export const processResponseData = (data, options = {}) => {
           }
           break;
 
+        case "chart":
+          console.log("[DEBUG] Processing chart data:", answer.data);
+
+          // Ensure we have the required chart properties
+          if (!answer.data.data || !Array.isArray(answer.data.data)) {
+            console.warn(
+              "[DEBUG] Chart missing data array, checking for plotly property",
+            );
+
+            // Check if data is in a plotly property
+            if (answer.data.plotly && answer.data.plotly.data) {
+              console.log(
+                "[DEBUG] Found data in plotly property, restructuring",
+              );
+              answer.data = {
+                data: answer.data.plotly.data,
+                layout: answer.data.plotly.layout || {},
+                title: answer.data.title || "",
+                fallback_table: answer.data.fallback_table || [],
+              };
+            }
+          }
+
+          // Ensure we have a layout object
+          if (!answer.data.layout) {
+            console.log("[DEBUG] Adding default layout to chart data");
+            answer.data.layout = {
+              autosize: true,
+              margin: { l: 50, r: 30, t: 50, b: 50 },
+              title: answer.data.title || "",
+            };
+          }
+
+          // Ensure we have a fallback table
+          if (!answer.data.fallback_table) {
+            console.log(
+              "[DEBUG] No fallback table for chart, creating empty one",
+            );
+            answer.data.fallback_table = [];
+          }
+          break;
+
         case "aggregation":
           // Ensure aggregation data is not an array with a single object
           if (Array.isArray(answer.data) && answer.data.length === 1) {
@@ -519,8 +561,117 @@ export const healthCheck = async () => {
   }
 };
 
+/**
+ * Send an analysis query to the backend
+ *
+ * @param {string} query - The user's analysis query
+ * @param {Object} context - Optional context data
+ * @param {Object} options - Additional options
+ * @returns {Promise<Object>} - The processed response data
+ */
+export const analyzeQuery = async (query, context = {}, options = {}) => {
+  const url = `${API_BASE_URL}/analyze`;
+
+  // Prevent request caching by appending a timestamp to the URL if forceRefresh is enabled
+  const urlWithCacheBust = options.forceRefresh
+    ? `${url}?_t=${new Date().getTime()}`
+    : url;
+
+  console.log(`[DEBUG] Sending analysis API request to ${urlWithCacheBust}`);
+  console.log(`[DEBUG] Analysis request options:`, options);
+
+  try {
+    const response = await fetch(urlWithCacheBust, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        // Add cache control headers to prevent caching
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        Pragma: "no-cache",
+        Expires: "0",
+        ...(options.headers || {}),
+      },
+      // Pass the query and context with cache-busting timestamp
+      body: JSON.stringify({
+        query,
+        context,
+        _timestamp: new Date().getTime(), // Add timestamp to payload to ensure unique requests
+        ...options.additionalData,
+      }),
+    });
+
+    console.log(`[DEBUG] Analysis response status:`, response.status);
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`API error (${response.status}): ${errorText}`);
+    }
+
+    const data = await response.json();
+    console.log(`[DEBUG] Raw analysis API response data:`, data);
+
+    // Process the response data with our enhanced helper function
+    const processedData = processResponseData(data, {
+      previousWidgetType: options.previousWidgetType,
+      query: query,
+      forceRefresh: options.forceRefresh,
+      isAnalysis: true,
+    });
+
+    console.log(`[DEBUG] Processed analysis API response:`, processedData);
+
+    // Check for chart_config in the response
+    if (processedData.chart_config) {
+      console.log(
+        `[DEBUG] Found chart_config in analysis response:`,
+        processedData.chart_config,
+      );
+
+      // If there's no answer.data or it's not already a chart, set it up as a chart
+      if (
+        !processedData.answer ||
+        !processedData.answer.data ||
+        processedData.answer.type !== "chart"
+      ) {
+        processedData.answer = {
+          type: "chart",
+          data: processedData.chart_config.plotly || {
+            data: processedData.chart_config.data || [],
+            layout: processedData.chart_config.layout || {},
+          },
+          metadata: {
+            widgetType: "chart",
+            title: processedData.chart_config.title || "Analysis Chart",
+          },
+          fallback_table: processedData.chart_config.fallback_table || [],
+        };
+
+        console.log(
+          `[DEBUG] Created chart answer from chart_config:`,
+          processedData.answer,
+        );
+      }
+    }
+
+    return processedData;
+  } catch (error) {
+    console.error("Analysis API error:", error);
+    console.error("Analysis API error details:", {
+      message: error.message,
+      stack: error.stack,
+      name: error.name,
+      query: query,
+      url: urlWithCacheBust,
+      options: options,
+      timestamp: new Date().toISOString(),
+    });
+    throw error;
+  }
+};
+
 const api = {
   sendQuery,
+  analyzeQuery,
   sendWidgetAction,
   getSchema,
   healthCheck,

@@ -5,6 +5,7 @@ import AggregationWidget from "./AggregationWidget";
 import ComparisonWidget from "./ComparisonWidget";
 import ConfirmationWidget from "./ConfirmationWidget";
 import OptionsWidget from "./OptionsWidget";
+import ChartWidget from "./ChartWidget";
 
 /**
  * Widget Registry System
@@ -28,6 +29,9 @@ const widgetRegistry = {
   table: TableWidget,
   aggregation: AggregationWidget,
   comparison: ComparisonWidget,
+
+  // Analytics Agent widgets
+  chart: ChartWidget,
 
   // Interactive widgets
   confirmation: ConfirmationWidget,
