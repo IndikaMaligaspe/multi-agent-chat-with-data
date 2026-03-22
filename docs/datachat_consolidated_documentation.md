@@ -21,11 +21,13 @@
 13. [How to Run](#13-how-to-run)
 14. [How to Add a New Widget Type](#14-how-to-add-a-new-widget-type)
 
+> **Analytics:** For full documentation of the Analysis Agent, analytics functions, chart configuration, and the MCP migration path, see [`docs/analysis_agent.md`](./analysis_agent.md).
+
 ---
 
 ## 1. Project Overview
 
-**DataChat** is a natural language → SQL → UI widget application. Users type plain-English questions in a chat interface; a GPT-4-powered SQL agent translates them into SQL, executes the query against a MySQL database, and displays the result as a typed, rich UI widget inside a React chat interface.
+**DataChat** is a natural language → SQL / analytics → UI widget application. Users type plain-English questions in a chat interface; a GPT-4-powered agent translates them into SQL or analytics operations, executes them against a MySQL database, and displays the result as a typed, rich UI widget inside a React chat interface.
 
 ### Core Flow
 
@@ -34,34 +36,44 @@ User types question
        │
        ▼
 React Chat UI (frontend)
-       │  POST /query
+       │  POST /query  (SQL or analytics, auto-routed)
+       │  POST /analyze (analytics-only, direct)
        ▼
 FastAPI Backend
        │
        ▼
 LangGraph Workflow
+  ├── query_router_node → classifies intent as "sql" or "analytics"
+  │
   ├── sql_node      → LangChain SQL Agent (GPT-4) → executes SQL via MCP
-  ├── validation_node → validates SQL result
-  └── answer_node   → detects widget type, formats response
+  │   └── validation_node → validates SQL result
+  │
+  └── analysis_node → AnalysisAgent (GPT-4o) → 7 tools (SQL + analytics)
+       │
+       ▼
+answer_node → detects widget type (table / aggregation / chart / text)
        │
        ▼
 Widget Formatter → JSON response
        │
        ▼
-React Widget Renderer → TableWidget / AggregationWidget / etc.
+React Widget Renderer → TableWidget / AggregationWidget / ChartWidget / etc.
 ```
 
 ### Technology Stack
 
-| Layer            | Technology                            |
-| ---------------- | ------------------------------------- |
-| Frontend         | React (functional + class components) |
-| Backend API      | FastAPI (Python)                      |
-| AI Orchestration | LangGraph StateGraph                  |
-| SQL Agent        | LangChain + GPT-4 (temperature=0)     |
-| Database         | MySQL                                 |
-| Observability    | Langfuse + OpenTelemetry              |
-| Logging          | Python `logging` with JSON formatter  |
+| Layer               | Technology                                    |
+| ------------------- | --------------------------------------------- |
+| Frontend            | React (functional + class components)         |
+| Backend API         | FastAPI (Python)                              |
+| AI Orchestration    | LangGraph StateGraph                          |
+| SQL Agent           | LangChain + GPT-4 (temperature=0)             |
+| Analysis Agent      | LangChain + GPT-4o (temperature=0)            |
+| Analytics Functions | NumPy · SciPy · Python stdlib                 |
+| Chart Rendering     | Plotly (server-side config) + react-plotly.js |
+| Database            | MySQL                                         |
+| Observability       | Langfuse + OpenTelemetry                      |
+| Logging             | Python `logging` with JSON formatter          |
 
 ---
 
@@ -110,18 +122,28 @@ React Widget Renderer → TableWidget / AggregationWidget / etc.
 [Entry]
    │
    ▼
-sql_node
-   │  Invokes LangChain SQL Agent (get_schema + execute_sql tools)
-   │  Stores result in AgentState.sql_result
-   ▼
-validation_node
-   │  Validates SQL result, checks for errors
-   ▼
-answer_node
-   │  Checks sql_result.output first (reuses agent answer)
-   │  Falls back to GPT-4 for formatting if needed
-   │  Detects widget type from data shape + query keywords
-   │  Calls WidgetFormatter to produce typed JSON
+query_router_node  (NEW — gpt-4o-mini classifies intent)
+   │
+   ├── intent = "sql" ───────────────────────────────────────┐
+   │                                                          ▼
+   │                                                       sql_node
+   │                                                          │  SQL Agent (get_schema + execute_sql)
+   │                                                          │  Stores result in AgentState.sql_result
+   │                                                          ▼
+   │                                                    validation_node
+   │                                                          │
+   └── intent = "analytics" ─────────────────────┐           │
+                                                  ▼           │
+                                            analysis_node     │
+                                                  │  ReAct Agent (7 tools)
+                                                  │  Stores result in AgentState.analysis_result
+                                                  │           │
+                                                  └─────┬─────┘
+                                                        ▼
+                                                   answer_node
+   │  Checks state.intent to pick result source (sql_result or analysis_result)
+   │  Detects widget type (table / aggregation / chart / text)
+   │  Calls WidgetFormatter.format_as_chart() when chart_config present
    ▼
 [Response → FastAPI → Frontend]
 ```
@@ -132,15 +154,36 @@ answer_node
 
 ### 3.1 `backend/main.py`
 
-The FastAPI application entry point. Defines three endpoints:
+The FastAPI application entry point. Defines four endpoints:
 
-| Endpoint  | Method | Description                                             |
-| --------- | ------ | ------------------------------------------------------- |
-| `/query`  | POST   | Accepts natural language query, returns widget response |
-| `/schema` | GET    | Returns the MySQL database schema                       |
-| `/health` | GET    | Health check endpoint                                   |
+| Endpoint   | Method | Description                                                                 |
+| ---------- | ------ | --------------------------------------------------------------------------- |
+| `/query`   | POST   | Accepts natural language query, auto-routed to SQL or analytics pipeline    |
+| `/analyze` | POST   | **NEW** — Dedicated analytics endpoint, bypasses guardrails, intent pre-set |
+| `/schema`  | GET    | Returns the MySQL database schema                                           |
+| `/health`  | GET    | Health check endpoint                                                       |
 
-Applies `LoggingMiddleware` globally. Uses `guardrails_validators.QueryRequest` for input validation. Handles JSON serialisation via `CustomJsonEncoder`.
+Applies `LoggingMiddleware` globally. Uses `guardrails_validators.QueryRequest` for input validation on `/query`. Handles JSON serialisation via `CustomJsonEncoder`.
+
+**`/analyze` request model:**
+
+```python
+class AnalyzeRequest(BaseModel):
+    query: str
+    context: Optional[Dict[str, Any]] = None
+```
+
+**`/analyze` response model:**
+
+```python
+class AnalyzeResponse(BaseModel):
+    success: bool
+    answer: Union[str, Dict[str, Any]]
+    chart_config: Optional[Dict[str, Any]]   # Plotly config, ready for <Plot>
+    analysis_metadata: Optional[Dict[str, Any]]
+    error: Optional[str]
+    trace_id: Optional[str]
+```
 
 ### 3.2 `backend/agents/sql_agent.py`
 
@@ -153,13 +196,32 @@ Configured with GPT-4 at `temperature=0` for deterministic SQL generation.
 
 ### 3.3 `backend/graph/workflow.py`
 
-Defines the LangGraph `StateGraph` with three nodes:
+Defines the LangGraph `StateGraph`. **Extended with three new nodes:**
 
 ```python
-# Node definitions
-sql_node       → runs sql_agent, populates AgentState.sql_result
-validation_node → validates sql_result, flags errors
-answer_node    → determines widget type, formats final response
+# Node definitions (updated)
+query_router_node → classifies intent as "sql" or "analytics" (NEW)
+sql_node          → runs sql_agent, populates AgentState.sql_result
+analysis_node     → runs AnalysisAgent, populates AgentState.analysis_result (NEW)
+validation_node   → validates sql_result, flags errors (SQL path only)
+answer_node       → determines widget type, formats final response (reads from either sql_result or analysis_result)
+```
+
+**Extended `AgentState` (backwards-compatible):**
+
+```python
+class AgentState(TypedDict):
+    query: str
+    intent: str                                                      # NEW: "sql" | "analytics"
+    sql_result: Annotated[List[Dict[str, Any]], operator.add]
+    analysis_result: Annotated[List[Dict[str, Any]], operator.add]  # NEW
+    validation_result: Annotated[List[Dict[str, Any]], operator.add]
+    final_answer: str
+    errors: Annotated[List[Dict[str, Any]], operator.add]
+    feedback_score: int
+    feedback_message: str
+    feedback_attempt: int
+    feedback_exceeded: bool
 ```
 
 **`validation_node` logic:**
@@ -201,16 +263,63 @@ Handles datetime serialisation to prevent `Object of type datetime is not JSON s
 
 `WidgetFormatter` class with type-specific formatting methods:
 
-| Method                            | Widget Type    | Output Structure              |
-| --------------------------------- | -------------- | ----------------------------- |
-| `format_as_table_widget()`        | `table`        | `{columns, rows, headers}`    |
-| `format_as_aggregation_widget()`  | `aggregation`  | `{label, value, count, unit}` |
-| `format_as_comparison_widget()`   | `comparison`   | `{items: [{label, value}]}`   |
-| `format_as_confirmation_widget()` | `confirmation` | `{message, options}`          |
-| `format_as_options_widget()`      | `options`      | `{prompt, choices}`           |
-| `format_as_text_widget()`         | `text`         | `{content}`                   |
+| Method                            | Widget Type       | Output Structure                             |
+| --------------------------------- | ----------------- | -------------------------------------------- |
+| `format_as_table_widget()`        | `table`           | `{columns, rows, headers}`                   |
+| `format_as_aggregation_widget()`  | `aggregation`     | `{label, value, count, unit}`                |
+| `format_as_comparison_widget()`   | `comparison`      | `{items: [{label, value}]}`                  |
+| `format_as_confirmation_widget()` | `confirmation`    | `{message, options}`                         |
+| `format_as_options_widget()`      | `options`         | `{prompt, choices}`                          |
+| `format_as_text_widget()`         | `text`            | `{content}`                                  |
+| `format_as_chart()`               | `chart` (**NEW**) | `{type, data, title, fallback_table, query}` |
+
+`format_as_chart()` accepts the dict returned by `generate_chart_config()` and wraps it in the standard widget envelope.
 
 Uses **relative imports** (`from .json_encoder import`) to avoid `No module named 'backend'` errors.
+
+### 3.8 `backend/analytics/` — Pure Analytics Functions (NEW)
+
+A standalone package of **pure Python functions** (no LangChain, no DB dependencies) operating on `List[Dict[str, Any]]` inputs:
+
+| Module            | Functions                                          | Purpose                               |
+| ----------------- | -------------------------------------------------- | ------------------------------------- |
+| `statistics.py`   | `compute_descriptive_stats`, `compute_correlation` | Descriptive stats + Pearson r         |
+| `trends.py`       | `compute_trend`, `compute_forecast`                | Linear trend + linear forecast        |
+| `outliers.py`     | `detect_outliers_iqr`, `detect_outliers_zscore`    | IQR and z-score outlier detection     |
+| `chart_config.py` | `generate_chart_config`                            | Plotly-compatible chart configuration |
+
+All functions are tagged `# MCP-READY` — they map 1-to-1 with future MCP tool definitions.
+
+➜ Full function signatures, parameters, and output schemas: [`docs/analysis_agent.md § 3`](./analysis_agent.md#3-available-analytics-functions)
+
+### 3.9 `backend/analytics_mcp_server.py` — Analytics Tool Gateway (NEW)
+
+A **plain Python class** (`AnalyticsMCPServer`) that wraps the analytics pure functions with:
+
+- Consistent `{success, result, error}` return envelope
+- Structured logging (entry, execution time, result)
+- `try/except` error isolation per method
+- `# MCP-MIGRATION:` comments documenting the future `@mcp.tool()` signature
+
+Instantiated once at module level: `analytics_mcp_server = AnalyticsMCPServer()`.
+
+### 3.10 `backend/agents/analysis_agent.py` — Analysis Agent (NEW)
+
+A ReAct agent (`AnalysisAgent`) using GPT-4o with 7 tools:
+
+| Tool               | Purpose                    |
+| ------------------ | -------------------------- |
+| `get_schema`       | Inspect table structure    |
+| `execute_sql`      | Fetch raw data rows        |
+| `compute_stats`    | Descriptive statistics     |
+| `compute_trend`    | Time-series trend          |
+| `compute_forecast` | Linear forecast            |
+| `detect_outliers`  | Anomaly detection          |
+| `generate_chart`   | Plotly chart configuration |
+
+Returns `{success, output, analysis_data, chart_config, full_trace}`.
+
+➜ Full documentation: [`docs/analysis_agent.md`](./analysis_agent.md)
 
 ### 3.6 `backend/json_encoder.py`
 
@@ -277,15 +386,16 @@ registerWidget(type, component); // registers a new widget type
 
 ### 4.5 Widget Components
 
-| Component             | File                     | Purpose                                                                     |
-| --------------------- | ------------------------ | --------------------------------------------------------------------------- |
-| `TableWidget`         | `TableWidget.js`         | Renders tabular SQL results; supports both array-row and object-row formats |
-| `AggregationWidget`   | `AggregationWidget.js`   | Renders single-value aggregations (COUNT, SUM, AVG)                         |
-| `ComparisonWidget`    | `ComparisonWidget.js`    | Side-by-side comparison of multiple values                                  |
-| `ConfirmationWidget`  | `ConfirmationWidget.js`  | Yes/No confirmation prompt with action round-trip                           |
-| `OptionsWidget`       | `OptionsWidget.js`       | Multi-choice option selector                                                |
-| `TextWidget`          | `TextWidget.js`          | Plain-text fallback renderer                                                |
-| `DirectTableRenderer` | `DirectTableRenderer.js` | Resilient direct table renderer, bypasses full widget pipeline              |
+| Component             | File                       | Purpose                                                                                          |
+| --------------------- | -------------------------- | ------------------------------------------------------------------------------------------------ |
+| `TableWidget`         | `TableWidget.js`           | Renders tabular SQL results; supports both array-row and object-row formats                      |
+| `AggregationWidget`   | `AggregationWidget.js`     | Renders single-value aggregations (COUNT, SUM, AVG)                                              |
+| `ComparisonWidget`    | `ComparisonWidget.js`      | Side-by-side comparison of multiple values                                                       |
+| `ConfirmationWidget`  | `ConfirmationWidget.js`    | Yes/No confirmation prompt with action round-trip                                                |
+| `OptionsWidget`       | `OptionsWidget.js`         | Multi-choice option selector                                                                     |
+| `TextWidget`          | `TextWidget.js`            | Plain-text fallback renderer                                                                     |
+| `DirectTableRenderer` | `DirectTableRenderer.js`   | Resilient direct table renderer, bypasses full widget pipeline                                   |
+| `ChartWidget`         | `ChartWidget.js` (**NEW**) | Renders Plotly charts from `chart_config`; falls back to `TableWidget` when Plotly data is empty |
 
 ### 4.6 React Hooks
 
@@ -350,7 +460,16 @@ As the application grows beyond the current chat interface, these layout compone
 
 ## 5. API Design
 
-### Standard Request
+### Endpoints Summary
+
+| Endpoint   | Method | Auth | Description                                             |
+| ---------- | ------ | ---- | ------------------------------------------------------- |
+| `/query`   | POST   | None | Natural language query — auto-routed (SQL or analytics) |
+| `/analyze` | POST   | None | **NEW** — Dedicated analytics endpoint, intent pre-set  |
+| `/schema`  | GET    | None | Returns the MySQL database schema                       |
+| `/health`  | GET    | None | Health check                                            |
+
+### `POST /query` — Standard Request
 
 ```http
 POST /query
@@ -455,6 +574,44 @@ Content-Type: application/json
 }
 ```
 
+**Chart widget response** (from `POST /analyze` or routed analytics via `POST /query`):
+
+```json
+{
+  "success": true,
+  "answer": "Revenue grew 12% month-over-month with an upward trend (r²=0.91)...",
+  "chart_config": {
+    "chart_type": "line",
+    "title": "Monthly Revenue Trend",
+    "plotly": {
+      "data": [
+        {
+          "type": "scatter",
+          "mode": "lines+markers",
+          "x": ["2025-01", "2025-02"],
+          "y": [41200.0, 43800.0]
+        }
+      ],
+      "layout": {
+        "title": "Monthly Revenue Trend",
+        "xaxis": { "title": "order_date" },
+        "yaxis": { "title": "total_amount" }
+      }
+    },
+    "fallback_table": [{ "order_date": "2025-01", "total_amount": 41200.0 }]
+  },
+  "analysis_metadata": {
+    "direction": "up",
+    "slope_per_period": 1234.5,
+    "r_squared": 0.91
+  },
+  "error": null,
+  "trace_id": "req-a1b2c3d4"
+}
+```
+
+➜ For full API usage examples and all analytics endpoints, see [`docs/analysis_agent.md § 2`](./analysis_agent.md#2-using-the-analysis-agent-via-the-api).
+
 ---
 
 ## 6. Widget Framework
@@ -465,7 +622,20 @@ Content-Type: application/json
 
 1. **Data shape analysis** — single-value results → aggregation; multi-row → table; two-column comparison → comparison
 2. **Query keyword matching** — `COUNT`, `SUM`, `AVG`, `TOTAL`, `HOW MANY` → aggregation; `COMPARE`, `VS` → comparison
-3. **Default fallback** — unrecognised shapes → text widget
+3. **Chart config presence** — when `analysis_result` contains a `chart_config` key, `format_as_chart()` is called → `"chart"` widget type (**NEW**)
+4. **Default fallback** — unrecognised shapes → text widget
+
+### Widget Type Reference
+
+| `type`           | Widget Component        | Triggered by                        |
+| ---------------- | ----------------------- | ----------------------------------- |
+| `"table"`        | `TableWidget`           | SQL SELECT with multiple rows       |
+| `"aggregation"`  | `AggregationWidget`     | COUNT/SUM/AVG scalar result         |
+| `"comparison"`   | `ComparisonWidget`      | Two-value comparison                |
+| `"chart"`        | `ChartWidget` (**NEW**) | Analysis result with `chart_config` |
+| `"text"`         | `TextWidget`            | Simple text answer                  |
+| `"options"`      | `OptionsWidget`         | Disambiguation prompt               |
+| `"confirmation"` | `ConfirmationWidget`    | Action confirmation                 |
 
 ### Widget Rendering Pipeline (Frontend)
 
@@ -537,6 +707,7 @@ Integrates Langfuse and OpenTelemetry:
 
 - **`@observe` decorator** — wraps functions to create Langfuse traces
 - **`propagate_attributes()`** — propagates trace attributes across LangGraph nodes
+- **`trace_analysis_run(query)`** (**NEW**) — wraps the analytics workflow with `@observe(name="DataChat Analysis")`, pre-sets `intent = "analytics"`, and tags the Langfuse trace with `query_type: "analysis"`
 
 ### `backend/middleware/logging_middleware.py`
 
@@ -626,6 +797,20 @@ Integrated with Langfuse for LLM call tracing and OpenTelemetry for distributed 
 ### Feature 9: Comprehensive Debug Logging
 
 Emoji-prefixed `console.log` statements at every stage of the frontend rendering pipeline enable rapid visual debugging without external tools.
+
+### Feature 10: Analysis Agent & Analytics Pipeline (NEW)
+
+A complete analytics pipeline for statistical, trend, outlier, and chart queries:
+
+- **`AnalysisAgent`** — GPT-4o ReAct agent with 7 tools (2 DB + 5 analytics)
+- **`query_router_node`** — LLM-based intent classifier (sql vs analytics) as new workflow entry point
+- **`analytics/` pure functions** — `compute_descriptive_stats`, `compute_correlation`, `compute_trend`, `compute_forecast`, `detect_outliers_iqr`, `detect_outliers_zscore`, `generate_chart_config` — all MCP-READY
+- **`AnalyticsMCPServer`** — Option B Python class wrapper, structured for drop-in MCP server migration
+- **`POST /analyze`** — dedicated endpoint for analytics queries, bypasses guardrails
+- **`ChartWidget`** — Plotly React component with graceful table fallback
+- **Langfuse tracing** — analytics traces tagged `query_type: "analysis"` and visible as "DataChat Analysis"
+
+➜ Full documentation: [`docs/analysis_agent.md`](./analysis_agent.md)
 
 ---
 
@@ -724,15 +909,16 @@ The following table documents all issues discovered and resolved during developm
 
 The following items are known gaps that have not yet been addressed:
 
-| Gap                                        | Description                                                    | Impact                                          |
-| ------------------------------------------ | -------------------------------------------------------------- | ----------------------------------------------- |
-| No automated tests                         | No unit, integration, or E2E tests for backend or frontend     | High — regressions go undetected                |
-| No authentication                          | API endpoints have no auth/authorization                       | High — unsuitable for production                |
-| `AgentState.sql_result` type inconsistency | Type annotation says `dict` but sometimes receives `list`      | Medium — could cause runtime errors             |
-| No MySQL connection pooling                | New connection created per query                               | Medium — performance and reliability under load |
-| Incomplete widget test plan                | `docs/widget_test_plan.md` test cases blocked by import errors | Medium — coverage gaps unknown                  |
-| No widget transition animations            | CSS classes prepared for transitions but unused                | Low — UX enhancement only                       |
-| No JSON schema validation                  | Widget `data` payloads not validated against a schema          | Medium — malformed data silently breaks widgets |
+| Gap                                              | Description                                                                                         | Impact                                                     |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| No authentication                                | API endpoints have no auth/authorization                                                            | High — unsuitable for production                           |
+| `AgentState.sql_result` type inconsistency       | Type annotation says `dict` but sometimes receives `list`                                           | Medium — could cause runtime errors                        |
+| No MySQL connection pooling                      | New connection created per query                                                                    | Medium — performance and reliability under load            |
+| No widget transition animations                  | CSS classes prepared for transitions but unused                                                     | Low — UX enhancement only                                  |
+| No JSON schema validation                        | Widget `data` payloads not validated against a schema                                               | Medium — malformed data silently breaks widgets            |
+| MCP migration pending                            | `analytics_mcp_server.py` is Option B (Python class); Option C (real MCP server) is a future sprint | Low — no user-facing impact; architecture improvement only |
+| Forecast confidence limited to linear regression | `compute_forecast` uses only linear regression; exponential smoothing not yet implemented           | Low — affects forecast accuracy for non-linear trends      |
+| No chart interactivity hooks                     | `ChartWidget` renders Plotly charts but doesn't forward Plotly click/hover events to the backend    | Low — UX enhancement                                       |
 
 ---
 
@@ -876,18 +1062,30 @@ Follow this step-by-step checklist to add a new widget type to the DataChat appl
 
 ### Backend Files
 
-| File                                       | Role                                                                  |
-| ------------------------------------------ | --------------------------------------------------------------------- |
-| `backend/main.py`                          | FastAPI app, endpoint definitions                                     |
-| `backend/agents/sql_agent.py`              | LangChain SQL agent with `get_schema` + `execute_sql` tools           |
-| `backend/graph/workflow.py`                | LangGraph StateGraph: `sql_node → validation_node → answer_node`      |
-| `backend/mcp_server.py`                    | MySQL abstraction: `execute_query()` + `get_schema()`                 |
-| `backend/widget_formatter.py`              | `WidgetFormatter` class with per-type format methods                  |
-| `backend/json_encoder.py`                  | `CustomJsonEncoder` / `DateTimeEncoder` for datetime serialisation    |
-| `backend/guardrails_validators.py`         | Pydantic `QueryRequest` with SQL injection prevention                 |
-| `backend/observability/logging.py`         | `JsonFormatter`, `RequestContext`, `get_logger()`, `log_with_props()` |
-| `backend/observability/tracing.py`         | Langfuse + OpenTelemetry integration                                  |
-| `backend/middleware/logging_middleware.py` | FastAPI middleware for `request_id` generation and request timing     |
+| File                                         | Role                                                                             |
+| -------------------------------------------- | -------------------------------------------------------------------------------- |
+| `backend/main.py`                            | FastAPI app — `POST /query`, `POST /analyze` (NEW), `GET /schema`, `GET /health` |
+| `backend/agents/sql_agent.py`                | LangChain SQL agent with `get_schema` + `execute_sql` tools                      |
+| `backend/agents/analysis_agent.py`           | **NEW** — ReAct analysis agent with 7 tools (GPT-4o)                             |
+| `backend/graph/workflow.py`                  | LangGraph StateGraph — extended with `query_router_node` + `analysis_node`       |
+| `backend/graph/nodes/query_router_node.py`   | **NEW** — LLM-based intent classifier (sql vs analytics)                         |
+| `backend/graph/nodes/analysis_node.py`       | **NEW** — LangGraph node invoking `AnalysisAgent`                                |
+| `backend/mcp_server.py`                      | MySQL abstraction: `execute_query()` + `get_schema()`                            |
+| `backend/analytics_mcp_server.py`            | **NEW** — Option B Python wrapper around analytics functions                     |
+| `backend/analytics/__init__.py`              | **NEW** — Package exports for all pure analytics functions                       |
+| `backend/analytics/statistics.py`            | **NEW** — `compute_descriptive_stats`, `compute_correlation`                     |
+| `backend/analytics/trends.py`                | **NEW** — `compute_trend`, `compute_forecast`                                    |
+| `backend/analytics/outliers.py`              | **NEW** — `detect_outliers_iqr`, `detect_outliers_zscore`                        |
+| `backend/analytics/chart_config.py`          | **NEW** — `generate_chart_config` (Plotly-compatible)                            |
+| `backend/widget_formatter.py`                | `WidgetFormatter` — extended with `format_as_chart()` (NEW)                      |
+| `backend/json_encoder.py`                    | `CustomJsonEncoder` / `DateTimeEncoder` for datetime serialisation               |
+| `backend/guardrails_validators.py`           | Pydantic `QueryRequest` with SQL injection prevention                            |
+| `backend/observability/logging.py`           | `JsonFormatter`, `RequestContext`, `get_logger()`, `log_with_props()`            |
+| `backend/observability/tracing.py`           | Langfuse + OpenTelemetry — extended with `trace_analysis_run()` (NEW)            |
+| `backend/middleware/logging_middleware.py`   | FastAPI middleware for `request_id` generation and request timing                |
+| `backend/tests/test_analytics.py`            | **NEW** — Unit tests for pure analytics functions                                |
+| `backend/tests/test_analysis_agent.py`       | **NEW** — Integration tests for `AnalysisAgent`                                  |
+| `backend/tests/test_integration_analysis.py` | **NEW** — End-to-end integration tests for analytics pipeline                    |
 
 ### Frontend Files
 
@@ -896,7 +1094,7 @@ Follow this step-by-step checklist to add a new widget type to the DataChat appl
 | `frontend/src/App.js`                                    | Root component; hook wiring via `onResponseReceived` callback |
 | `frontend/src/components/messages/AIMessage.js`          | Widget type detection and rendering (direct + standard paths) |
 | `frontend/src/components/widgets/WidgetContainer.js`     | Class component; Error Boundary + data normalisation          |
-| `frontend/src/components/widgets/WidgetRegistry.js`      | Widget type → component registry                              |
+| `frontend/src/components/widgets/WidgetRegistry.js`      | Widget type → component registry (extended with `chart`)      |
 | `frontend/src/components/widgets/TableWidget.js`         | Table renderer (dual array/object row format support)         |
 | `frontend/src/components/widgets/AggregationWidget.js`   | Single-value aggregation renderer                             |
 | `frontend/src/components/widgets/ComparisonWidget.js`    | Side-by-side value comparison renderer                        |
@@ -904,13 +1102,24 @@ Follow this step-by-step checklist to add a new widget type to the DataChat appl
 | `frontend/src/components/widgets/OptionsWidget.js`       | Multi-choice option selector                                  |
 | `frontend/src/components/widgets/TextWidget.js`          | Plain-text fallback renderer                                  |
 | `frontend/src/components/widgets/DirectTableRenderer.js` | Resilient direct table renderer bypassing full pipeline       |
+| `frontend/src/components/widgets/ChartWidget.js`         | **NEW** — Plotly React chart renderer with table fallback     |
+| `frontend/src/components/widgets/ChartWidget.css`        | **NEW** — Chart widget styles                                 |
 | `frontend/src/components/hooks/useSendMessage.js`        | API call hook with `lastWidgetType` tracking                  |
 | `frontend/src/components/hooks/useChatMessages.js`       | Chat message state management                                 |
 | `frontend/src/components/hooks/useWidgetActions.js`      | Interactive widget action callbacks                           |
-| `frontend/src/services/api.js`                           | HTTP client with trust-API-first `processResponseData()`      |
+| `frontend/src/services/api.js`                           | HTTP client — `sendQuery()` + `analyzeQuery()` (NEW)          |
 | `frontend/src/utils/messageFormatter.js`                 | API response → message object parser                          |
 | `frontend/src/utils/widgetUtils.js`                      | `shouldReplaceWidget()` transition logic                      |
 
+### Documentation Files
+
+| File                                          | Role                                                               |
+| --------------------------------------------- | ------------------------------------------------------------------ |
+| `docs/datachat_consolidated_documentation.md` | This document — consolidated project reference                     |
+| `docs/analysis_agent.md`                      | **NEW** — Comprehensive analysis agent documentation               |
+| `plans/analysis_agent_design.md`              | Original technical design specification for the analytics pipeline |
+| `plans/TODO.md`                               | Sprint-by-sprint implementation checklist (Phases 0–8)             |
+
 ---
 
-_Document generated from Phase 1 comprehensive project analysis and Phase 3 Boomerang Pipeline. Last updated: 2026-03-20._
+_Last updated: 2026-03-22 — Phase 8 (Docs) complete. Analytics pipeline (Phases 0–7) merged to master._
