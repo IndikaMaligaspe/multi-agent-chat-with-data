@@ -12,9 +12,11 @@ These tests verify that the Analysis Agent can:
 import pytest
 import json
 from unittest.mock import patch, MagicMock
+from fastapi.testclient import TestClient
 from agents.analysis_agent import AnalysisAgent
 from analytics_mcp_server import analytics_mcp_server
 from mcp_server import mcp_server
+from main import app
 
 # Sample data for testing
 SAMPLE_ORDERS_DATA = [
@@ -363,3 +365,102 @@ class TestAnalysisAgent:
         assert result['success'] is False
         assert 'error' in result
         assert result['error'] == "Test error"
+
+    def test_analyze_endpoint(self, mock_mcp_server, mock_analytics_mcp_server, mock_agent_executor):
+        """Test the /analyze endpoint"""
+        # Create a test client
+        client = TestClient(app)
+        
+        # Mock the trace_analysis_run function
+        with patch('main.trace_analysis_run') as mock_trace:
+            # Configure the mock to return a result with chart_config and analysis_data
+            mock_trace.return_value = {
+                'final_answer': 'The monthly order amount shows an upward trend with a slope of $75.00 per month.',
+                'analysis_result': [{
+                    'chart_config': SAMPLE_CHART_RESULT['result'],
+                    'analysis_data': SAMPLE_TREND_RESULT['result']
+                }]
+            }
+            
+            # Make a request to the endpoint
+            response = client.post(
+                "/analyze",
+                json={"query": "What is the trend in monthly order amounts?"}
+            )
+            
+            # Check that the response is successful
+            assert response.status_code == 200
+            
+            # Check the response structure
+            data = response.json()
+            assert data['success'] is True
+            assert data['answer'] == 'The monthly order amount shows an upward trend with a slope of $75.00 per month.'
+            assert 'chart_config' in data
+            assert 'analysis_metadata' in data
+            assert 'trace_id' in data
+            
+            # Verify the chart_config matches the expected result
+            assert data['chart_config'] == SAMPLE_CHART_RESULT['result']
+            
+            # Verify the analysis_metadata matches the expected result
+            assert data['analysis_metadata'] == SAMPLE_TREND_RESULT['result']
+            
+            # Verify trace_analysis_run was called with the correct query
+            mock_trace.assert_called_once_with("What is the trend in monthly order amounts?")
+    
+    def test_analyze_endpoint_with_context(self, mock_mcp_server, mock_analytics_mcp_server, mock_agent_executor):
+        """Test the /analyze endpoint with context"""
+        # Create a test client
+        client = TestClient(app)
+        
+        # Mock the trace_analysis_run function
+        with patch('main.trace_analysis_run') as mock_trace:
+            # Configure the mock to return a result
+            mock_trace.return_value = {
+                'final_answer': 'The analysis result with context',
+                'analysis_result': [{
+                    'chart_config': SAMPLE_CHART_RESULT['result'],
+                    'analysis_data': SAMPLE_TREND_RESULT['result']
+                }]
+            }
+            
+            # Make a request to the endpoint with context
+            response = client.post(
+                "/analyze",
+                json={
+                    "query": "What is the trend in monthly order amounts?",
+                    "context": {"table": "orders", "filter": "status='completed'"}
+                }
+            )
+            
+            # Check that the response is successful
+            assert response.status_code == 200
+            
+            # Check the response structure
+            data = response.json()
+            assert data['success'] is True
+            assert data['answer'] == 'The analysis result with context'
+            
+            # Verify trace_analysis_run was called with the correct query
+            mock_trace.assert_called_once_with("What is the trend in monthly order amounts?")
+    
+    def test_analyze_endpoint_error(self, mock_mcp_server, mock_analytics_mcp_server, mock_agent_executor):
+        """Test the /analyze endpoint error handling"""
+        # Create a test client
+        client = TestClient(app)
+        
+        # Mock the trace_analysis_run function to raise an exception
+        with patch('main.trace_analysis_run') as mock_trace:
+            mock_trace.side_effect = Exception("Test error")
+            
+            # Make a request to the endpoint
+            response = client.post(
+                "/analyze",
+                json={"query": "What is the trend in monthly order amounts?"}
+            )
+            
+            # Check the response
+            data = response.json()
+            assert data['success'] is False
+            assert data['error'] == "Test error"
+            assert 'trace_id' in data

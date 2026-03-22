@@ -3,9 +3,9 @@ from json_encoder import CustomJsonEncoder
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import time
-from typing import Union, Dict, Any
+from typing import Union, Dict, Any, Optional
 from guardrails_validators import validate_query
-from observability.tracing import trace_agent_run
+from observability.tracing import trace_agent_run, trace_analysis_run
 from observability.logging import get_logger, RequestContext, log_with_props, log_execution_time
 from middleware.logging_middleware import LoggingMiddleware
 
@@ -32,6 +32,18 @@ class QueryResponse(BaseModel):
     answer: Union[str, Dict[str, Any]] = Field(None, description="The answer to the query, which can be a string or a widget object.")
     error: str = None
     trace_id: str = None
+
+class AnalyzeRequest(BaseModel):
+    query: str
+    context: Optional[Dict[str, Any]] = None
+
+class AnalyzeResponse(BaseModel):
+    success: bool
+    answer: Union[str, Dict[str, Any]] = None
+    chart_config: Optional[Dict[str, Any]] = None
+    analysis_metadata: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    trace_id: Optional[str] = None
 
 @app.get("/")
 def read_root():
@@ -110,6 +122,56 @@ def get_schema():
                       error=str(e),
                       exc_info=True)
         raise HTTPException(status_code=500, detail="Error retrieving database schema")
+
+@app.post("/analyze", response_model=AnalyzeResponse)
+def handle_analyze(request: AnalyzeRequest):
+    """
+    Dedicated endpoint for analytical queries.
+    Routes directly into the LangGraph workflow with intent pre-set to 'analytics'.
+    """
+    request_id = RequestContext.get_request_id()
+    
+    log_with_props(logger, "info", "Processing analysis request",
+                  query=request.query,
+                  request_id=request_id)
+    
+    try:
+        # Process the query with tracing
+        with log_execution_time(logger, "analysis_processing"):
+            answer = trace_analysis_run(request.query)
+        
+        # Extract results
+        final_answer = answer.get('final_answer', 'No answer generated')
+        chart_config = None
+        analysis_metadata = None
+        
+        # Extract chart_config from the last analysis result if available
+        if answer.get('analysis_result') and len(answer.get('analysis_result', [])) > 0:
+            last_result = answer['analysis_result'][-1]
+            chart_config = last_result.get('chart_config')
+            analysis_metadata = last_result.get('analysis_data')
+        
+        log_with_props(logger, "info", "Analysis request successfully processed",
+                      answer_length=len(str(final_answer)) if final_answer else 0,
+                      has_chart=chart_config is not None)
+        
+        return AnalyzeResponse(
+            success=True,
+            answer=final_answer,
+            chart_config=chart_config,
+            analysis_metadata=analysis_metadata,
+            trace_id=request_id
+        )
+    except Exception as e:
+        log_with_props(logger, "error", "Error processing analysis request",
+                      error=str(e),
+                      query=request.query,
+                      exc_info=True)
+        return AnalyzeResponse(
+            success=False,
+            error=str(e),
+            trace_id=request_id
+        )
 
 @app.middleware("http")
 async def add_process_time_header(request: Request, call_next):
