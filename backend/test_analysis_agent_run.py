@@ -3,7 +3,7 @@ Simple test script to verify that the Analysis Agent can run successfully.
 This script initializes the Analysis Agent and runs a simple query.
 
 Usage:
-    python -m backend.test_analysis_agent_run
+    python3 -m backend.test_analysis_agent_run
 """
 
 import sys

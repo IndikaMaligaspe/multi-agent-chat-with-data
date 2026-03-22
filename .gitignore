@@ -1,2 +1,5 @@
 .env
 venv
+backend/logs/datachat.log
+*.pyc
+__pycache__/

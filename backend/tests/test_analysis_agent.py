@@ -12,9 +12,9 @@ These tests verify that the Analysis Agent can:
 import pytest
 import json
 from unittest.mock import patch, MagicMock
-from backend.agents.analysis_agent import AnalysisAgent
-from backend.analytics_mcp_server import analytics_mcp_server
-from backend.mcp_server import mcp_server
+from agents.analysis_agent import AnalysisAgent
+from analytics_mcp_server import analytics_mcp_server
+from mcp_server import mcp_server
 
 # Sample data for testing
 SAMPLE_ORDERS_DATA = [
@@ -169,7 +169,7 @@ MOCK_AGENT_RESPONSE = {
 @pytest.fixture
 def mock_mcp_server():
     """Mock the MCP server for testing"""
-    with patch('backend.agents.analysis_agent.mcp_server') as mock_mcp:
+    with patch('agents.analysis_agent.mcp_server') as mock_mcp:
         # Mock get_schema
         mock_mcp.get_schema.return_value = SAMPLE_SCHEMA
         
@@ -185,7 +185,7 @@ def mock_mcp_server():
 @pytest.fixture
 def mock_analytics_mcp_server():
     """Mock the Analytics MCP server for testing"""
-    with patch('backend.agents.analysis_agent.analytics_mcp_server') as mock_analytics:
+    with patch('agents.analysis_agent.analytics_mcp_server') as mock_analytics:
         # Mock compute_stats
         mock_analytics.compute_stats.return_value = SAMPLE_STATS_RESULT
         
@@ -206,7 +206,7 @@ def mock_analytics_mcp_server():
 @pytest.fixture
 def mock_agent_executor():
     """Mock the LangGraph agent executor"""
-    with patch('backend.agents.analysis_agent.create_react_agent') as mock_create_agent:
+    with patch('agents.analysis_agent.create_react_agent') as mock_create_agent:
         mock_executor = MagicMock()
         mock_executor.invoke.return_value = MOCK_AGENT_RESPONSE
         mock_create_agent.return_value = mock_executor
