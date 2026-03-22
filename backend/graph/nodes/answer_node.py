@@ -1,0 +1,815 @@
+"""
+Answer Node for the LangGraph workflow.
+
+This module contains the answer_node function that formats the final answer
+based on the results from either the SQL agent or Analysis agent.
+"""
+
+import re
+import json
+import time
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import AIMessage
+from ..state import AgentState
+from observability.logging import get_logger, log_with_props, log_execution_time, RequestContext
+
+# Initialize logger
+logger = get_logger(__name__)
+
+# Try to import WidgetFormatter with proper error handling
+try:
+    from widget_formatter import WidgetFormatter, DateTimeEncoder
+    WIDGET_FORMATTER_AVAILABLE = True
+except ImportError:
+    logger.error("Failed to import WidgetFormatter. Widget functionality will be limited.", exc_info=True)
+    WIDGET_FORMATTER_AVAILABLE = False
+    
+    # Create fallback implementations to avoid errors
+    class FallbackWidgetFormatter:
+        """Fallback implementation when real WidgetFormatter is unavailable"""
+        @staticmethod
+        def format_response(data, query="", widget_type="text", metadata=None, fallback=None):
+            """Simple fallback that returns data as text widget"""
+            return {
+                "type": "text",
+                "data": str(data),
+                "query": query,
+                "fallback": fallback or str(data)
+            }
+        
+        @staticmethod
+        def format_as_chart(data, query="", metadata=None):
+            """Fallback chart formatter"""
+            return {
+                "type": "text",
+                "data": f"Chart data: {str(data)}",
+                "query": query,
+                "fallback": f"Chart data: {str(data)}"
+            }
+    
+    class FallbackDateTimeEncoder(json.JSONEncoder):
+        """Simple fallback encoder that converts datetime to ISO format string"""
+        def default(self, obj):
+            if hasattr(obj, 'isoformat'):
+                return obj.isoformat()
+            return str(obj)
+    
+    # Assign fallbacks to the expected names
+    WidgetFormatter = FallbackWidgetFormatter
+    DateTimeEncoder = FallbackDateTimeEncoder
+
+def answer_node(state: AgentState) -> AgentState:
+    """ 
+    Final Answer Generation Node
+    
+    This node formats the final answer based on the results from either
+    the SQL agent or Analysis agent.
+    
+    Args:
+        state: The current workflow state
+        
+    Returns:
+        Updated state with formatted final answer
+    """
+    node_name = "answer_node"
+    request_id = RequestContext.get_request_id()
+    
+    # Log node entry
+    log_with_props(logger, "info", f"Entering {node_name}",
+                  node=node_name,
+                  request_id=request_id,
+                  intent=state.get('intent', 'sql'))
+    
+    try:
+        # Initialize LLM
+        llm = ChatOpenAI(model="gpt-4", temperature=0.3)
+        
+        # Determine which result to use based on intent
+        intent = state.get('intent', 'sql')
+        
+        if intent == 'analytics' and state.get('analysis_result') and len(state['analysis_result']) > 0:
+            # Use analysis result for analytics intent
+            log_with_props(logger, "info", f"Using analysis result for intent: {intent}",
+                          node=node_name,
+                          request_id=request_id)
+            
+            result_obj = state['analysis_result'][-1]
+            
+            # Check if there's a chart_config in the result
+            chart_config = result_obj.get('chart_config')
+            if chart_config and WIDGET_FORMATTER_AVAILABLE:
+                log_with_props(logger, "info", f"Found chart_config in analysis result",
+                              node=node_name,
+                              request_id=request_id,
+                              chart_type=chart_config.get('chart_type'))
+                
+                # Format as chart widget
+                formatted_widget = WidgetFormatter.format_as_chart(
+                    data=chart_config,
+                    query=state['query'],
+                    metadata=result_obj.get('analysis_data')
+                )
+                
+                return {
+                    **state,
+                    'final_answer': formatted_widget
+                }
+            
+            # If no chart_config or widget formatter not available, use the output as text
+            output = result_obj.get('output', '')
+            formatted_widget = WidgetFormatter.format_response(
+                data=output,
+                query=state['query'],
+                widget_type="text"
+            )
+            
+            return {
+                **state,
+                'final_answer': formatted_widget
+            }
+        else:
+            # Use SQL result for sql intent (default path)
+            log_with_props(logger, "info", f"Using SQL result for intent: {intent}",
+                          node=node_name,
+                          request_id=request_id)
+            
+            # Get the raw SQL result object
+            sql_result_obj = state['sql_result'][-1] if state.get('sql_result') and len(state['sql_result']) > 0 else {}
+            
+            # Extract success status and error message from the SQL result object
+            success = sql_result_obj.get('success', False)
+            error_message = sql_result_obj.get('error')
+            existing_answer = sql_result_obj.get('output', '')
+            
+            # Dump the full structure for debugging
+            log_with_props(logger, "debug", f"Full SQL result object in {node_name}",
+                          node=node_name,
+                          request_id=request_id,
+                          sql_result_obj=str(sql_result_obj)[:500])  # Truncate to avoid huge logs
+            
+            if not success:
+                # Handle error case with text widget
+                log_with_props(logger, "warning", f"SQL query failed: {error_message}",
+                              node=node_name,
+                              request_id=request_id,
+                              error=error_message)
+                              
+                error_response = WidgetFormatter.format_response(
+                    f"The query failed: {error_message}",
+                    query=state['query'],
+                    widget_type="text"
+                )
+                
+                return {
+                    **state,
+                    'final_answer': error_response
+                }
+            
+            # Process the SQL result data
+            return process_sql_result(state, sql_result_obj, llm, node_name, request_id)
+    except Exception as e:
+        # Log any exceptions
+        error_message = str(e)
+        log_with_props(logger, "error", f"Error in {node_name}",
+                      node=node_name,
+                      request_id=request_id,
+                      error=error_message,
+                      exc_info=True)
+        
+        # Instead of re-raising, provide a user-friendly error message
+        # This ensures the workflow continues and the user gets a response
+        error_response = f"""I encountered an error while processing your query:
+        
+        Query: {state.get('query', 'Unknown query')}
+        
+        Error details: {error_message}
+        
+        Please try rephrasing your question or contact support if this issue persists.
+        """
+        
+        # Format the error message as a text widget
+        formatted_error = WidgetFormatter.format_response(
+            data=error_response,
+            query=state.get('query', 'Unknown query'),
+            widget_type="text"
+        )
+        
+        # Return a state with the formatted error widget as the final answer
+        return {
+            **state,
+            'final_answer': formatted_error,
+            'errors': state.get('errors', []) + [{
+                'node': node_name,
+                'error': error_message,
+                'timestamp': time.time()
+            }]
+        }
+
+def extract_numerical_data(text, node_name, request_id):
+    """
+    Extract numerical data from simple text responses like:
+    "You have a total of 3 customers."
+    "There are 42 orders in the database."
+    "The average order value is $56.78."
+    
+    Returns a list with a dict containing the extracted value and appropriate labels,
+    or None if no numerical data could be extracted.
+    """
+    if not isinstance(text, str) or not text:
+        return None
+        
+    # Patterns to match different types of numerical responses
+    count_patterns = [
+        # "You have X customers", "There are X customers"
+        r'(?:have|has|are|is)(?:\sa\stotal\sof)?(?:\sabout)?\s+(\d+)\s+(\w+)',
+        # "Total customers: X", "Number of orders: X"
+        r'(?:total|number\sof)\s+(\w+)[:\s]+(\d+)',
+        # "X customers found", "X records match"
+        r'(\d+)\s+(\w+)(?:\s+found|\s+exist|\s+match)',
+    ]
+    
+    for pattern in count_patterns:
+        matches = re.findall(pattern, text, re.IGNORECASE)
+        if matches:
+            for match in matches:
+                # Check which group contains the number vs the label
+                if match[0].isdigit():
+                    value, label = int(match[0]), match[1]
+                else:
+                    label, value = match[0], int(match[1])
+                
+                log_with_props(logger, "debug", f"Extracted numerical data in {node_name}",
+                              node=node_name,
+                              request_id=request_id,
+                              value=value,
+                              label=label)
+                
+                return [{
+                    "value": value,
+                    "label": f"Total {label.title()}"
+                }]
+    
+    # Extract floating point values (like prices, averages)
+    decimal_patterns = [
+        # "Average is X", "Price is X"
+        r'(?:average|avg|price|cost|value)(?:\s+is|\s*:)\s*\$?(\d+\.\d+)',
+        # "X dollars average"
+        r'\$?(\d+\.\d+)(?:\s+dollars|\s+average|\s+mean)'
+    ]
+    
+    for pattern in decimal_patterns:
+        matches = re.findall(pattern, text, re.IGNORECASE)
+        if matches:
+            value = float(matches[0])
+            
+            # Try to determine an appropriate label based on the text
+            label = "Value"
+            if "price" in text.lower() or "$" in text or "dollar" in text.lower():
+                label = "Price"
+            elif "average" in text.lower() or "avg" in text.lower():
+                label = "Average"
+            elif "cost" in text.lower():
+                label = "Cost"
+            
+            log_with_props(logger, "debug", f"Extracted decimal value in {node_name}",
+                          node=node_name,
+                          request_id=request_id,
+                          value=value,
+                          label=label)
+            
+            return [{
+                "value": value,
+                "label": label
+            }]
+    
+    return None
+
+def parse_formatted_text(text, node_name, request_id):
+    """
+    Parse text-formatted SQL results into structured data.
+    Handles formats like:
+    ```
+    1. **John Doe**
+       - Email: john@example.com
+       - Country: USA
+       - Created At: March 11, 2026
+    ```
+    """
+    log_with_props(logger, "debug", f"Attempting to parse formatted text in {node_name}",
+                   node=node_name,
+                   request_id=request_id,
+                   text_length=len(text) if text else 0)
+    
+    # Check if it's a text-formatted result
+    if not isinstance(text, str) or not text or not ('**' in text and '-' in text):
+        log_with_props(logger, "debug", f"Text doesn't match expected format in {node_name}",
+                       node=node_name,
+                       request_id=request_id)
+        return []
+    
+    # Extract customer entries using regex
+    # This pattern looks for numbered entries with bold names
+    customer_pattern = r'(\d+)\.\s+\*\*(.*?)\*\*(.*?)(?=\d+\.\s+\*\*|\Z)'
+    customers = re.findall(customer_pattern, text, re.DOTALL)
+    
+    if not customers:
+        log_with_props(logger, "debug", f"No customer entries found in text in {node_name}",
+                       node=node_name,
+                       request_id=request_id)
+        return []
+        
+    structured_data = []
+    
+    # Process each entry (could be customer, order, product, etc.)
+    for entry in customers:
+        # Extract fields like "- Field: Value"
+        number, name, details = entry
+        field_pattern = r'-\s+(.*?):\s+(.*?)(?=\n\s+-|\Z)'
+        fields = re.findall(field_pattern, details, re.DOTALL)
+
+        # Determine the primary field name from the bold header
+        # Strip any trailing colon and whitespace
+        primary_field = name.strip().rstrip(':').strip() or "Entry"
+        
+        # Create object with dynamic field names based on content
+        entry_obj = {
+            "#": number.strip(),  # Use generic numbering
+            primary_field: ""     # Use the actual entity type as field name
+        }
+        
+        # Add each field from the details section
+        for field_name, field_value in fields:
+            clean_field_name = field_name.strip()
+            clean_field_value = field_value.strip()
+            
+            # If this is the primary field's value, update it
+            if clean_field_name.lower() == primary_field.lower():
+                entry_obj[primary_field] = clean_field_value
+            else:
+                # Otherwise add as a separate field
+                entry_obj[clean_field_name] = clean_field_value
+        
+        # Add the entry to our structured data
+        structured_data.append(entry_obj)
+        
+        log_with_props(logger, "debug",
+                       "Using dynamic field names in parse_formatted_text",
+                       node=node_name,
+                       request_id=request_id,
+                       entry_number=number.strip(),
+                       primary_field=primary_field,
+                       field_count=len(fields),
+                       field_names=list(entry_obj.keys()))
+    
+    log_with_props(logger, "info", f"Successfully parsed {len(structured_data)} entries from text in {node_name}",
+                   node=node_name,
+                   request_id=request_id,
+                   entry_count=len(structured_data),
+                   entry_type=primary_field if 'primary_field' in locals() else "unknown",
+                   fields=list(structured_data[0].keys()) if structured_data else [])
+                   
+    return structured_data
+
+def process_sql_result(state, sql_result_obj, llm, node_name, request_id):
+    """
+    Process SQL result data and format it as an appropriate widget.
+    
+    Args:
+        state: The current workflow state
+        sql_result_obj: The SQL result object
+        llm: The language model for fallback text generation
+        node_name: The name of the node for logging
+        request_id: The request ID for logging
+        
+    Returns:
+        Updated state with formatted SQL result
+    """
+    # More aggressive approach to find data anywhere in the structure
+    raw_data = []
+    
+    # First check direct access
+    if 'data' in sql_result_obj:
+        raw_data = sql_result_obj.get('data', [])
+    # Check if it's in a result dictionary
+    elif 'result' in sql_result_obj and isinstance(sql_result_obj['result'], dict):
+        if 'data' in sql_result_obj['result']:
+            raw_data = sql_result_obj['result'].get('data', [])
+    # Check if it's in the SQL output
+    elif 'output' in sql_result_obj and isinstance(sql_result_obj['output'], dict):
+        if 'data' in sql_result_obj['output']:
+            raw_data = sql_result_obj['output'].get('data', [])
+    # Check if the output is a text-formatted result like the customer example
+    elif 'output' in sql_result_obj and isinstance(sql_result_obj['output'], str):
+        log_with_props(logger, "info", f"Detected text-formatted SQL output in {node_name}",
+                      node=node_name,
+                      request_id=request_id,
+                      output_sample=sql_result_obj['output'][:100] if sql_result_obj['output'] else "")
+        # Try to parse the text-formatted output
+        text_data = parse_formatted_text(sql_result_obj['output'], node_name, request_id)
+        if text_data:
+            raw_data = text_data
+            log_with_props(logger, "info", f"Successfully parsed text-formatted SQL output in {node_name}",
+                          node=node_name,
+                          request_id=request_id,
+                          parsed_rows=len(text_data))
+        else:
+            # Try to extract numerical information from simple text responses
+            numerical_data = extract_numerical_data(sql_result_obj['output'], node_name, request_id)
+            if numerical_data:
+                raw_data = numerical_data
+                log_with_props(logger, "info", f"Extracted numerical data from text response in {node_name}",
+                              node=node_name,
+                              request_id=request_id,
+                              numerical_value=str(numerical_data))
+    # Check if we need to parse the last SQL agent message
+    elif 'messages' in sql_result_obj and isinstance(sql_result_obj['messages'], list) and sql_result_obj['messages']:
+        last_message = sql_result_obj['messages'][-1]
+        if isinstance(last_message, dict) and 'content' in last_message:
+            content = last_message['content']
+            # Try to find and parse a JSON block in the content
+            try:
+                json_matches = re.findall(r'```json\n(.*?)\n```', content, re.DOTALL)
+                if json_matches:
+                    parsed_content = json.loads(json_matches[0])
+                    if isinstance(parsed_content, dict) and 'data' in parsed_content:
+                        raw_data = parsed_content['data']
+                else:
+                    # If no JSON block, try to parse as text-formatted output
+                    text_data = parse_formatted_text(content, node_name, request_id)
+                    if text_data:
+                        raw_data = text_data
+            except Exception as e:
+                log_with_props(logger, "warning", f"Failed to extract data from message content: {str(e)}",
+                              node=node_name,
+                              request_id=request_id,
+                              error=str(e))
+    
+    # Add detailed logging about the data extraction
+    log_with_props(logger, "debug", f"Data extraction attempt in {node_name}",
+                  node=node_name,
+                  request_id=request_id,
+                  sql_result_keys=list(sql_result_obj.keys()) if isinstance(sql_result_obj, dict) else "Not a dict",
+                  raw_data_length=len(raw_data) if isinstance(raw_data, list) else "Not a list",
+                  raw_data_type=type(raw_data).__name__)
+    
+    # Pre-serialize data to handle datetime objects before processing
+    if isinstance(raw_data, list):
+        try:
+            # Convert datetime objects to ISO format strings using DateTimeEncoder
+            # Split into two steps for better debugging
+            json_str = json.dumps(raw_data, cls=DateTimeEncoder)
+            data = json.loads(json_str)
+            log_with_props(logger, "debug", f"Successfully pre-serialized data in {node_name}",
+                          node=node_name,
+                          request_id=request_id,
+                          raw_data_length=len(raw_data),
+                          processed_data_length=len(data))
+        except Exception as e:
+            log_with_props(logger, "warning", f"Failed to pre-serialize data: {str(e)}",
+                          node=node_name,
+                          request_id=request_id,
+                          error=str(e))
+            # Fall back to raw data if serialization fails
+            data = raw_data
+    else:
+        data = raw_data
+    
+    # Log data extraction for debugging
+    log_with_props(logger, "debug", f"Extracted SQL result data in {node_name}",
+                  node=node_name,
+                  request_id=request_id,
+                  data_rows=len(data) if isinstance(data, list) else 0,
+                  raw_data_rows=len(raw_data) if isinstance(raw_data, list) else 0,
+                  success=sql_result_obj.get('success', False),
+                  data_sample=str(data[:1]) if isinstance(data, list) and data else "No data")
+    
+    # If data is empty, fall back to LLM to explain why
+    if not data:
+        log_with_props(logger, "info", f"SQL query returned no data. Falling back to LLM for response.",
+                       node=node_name,
+                       request_id=request_id)
+        prompt = f"""The SQL query for "{state['query']}" returned no data. Please generate a user-friendly response indicating that no records were found.
+                     Also, provide suggestions for how the user might rephrase their query or what other information they might ask for.
+                     Format the response using markdown."""
+        response = llm.invoke(prompt)
+        formatted_widget = WidgetFormatter.format_response(
+            data=response.content,
+            query=state['query'],
+            widget_type="text"
+        )
+        return {
+            **state,
+            'final_answer': formatted_widget
+        }
+    
+    # If we have text output but parsing failed, check for simple numerical response before falling back to text
+    if 'output' in sql_result_obj and isinstance(sql_result_obj['output'], str) and not data:
+        # Try to detect if this is a numerical response that should be an aggregation widget
+        numerical_data = extract_numerical_data(sql_result_obj['output'], node_name, request_id)
+        
+        if numerical_data and len(numerical_data) == 1:
+            # Log the numerical data using JSON serialization for debugging
+            # Use the json module that's imported at the top level
+            json_data = json.dumps(numerical_data, cls=DateTimeEncoder)
+            
+            log_with_props(logger, "info", f"Converting simple text to aggregation widget in {node_name}",
+                          node=node_name,
+                          request_id=request_id,
+                          numerical_data=json_data,
+                          data_value=numerical_data[0].get('value'),
+                          data_label=numerical_data[0].get('label'))
+            
+            # Create a clean data object for the aggregation widget
+            aggregation_data = {
+                "value": numerical_data[0].get('value'),
+                "label": numerical_data[0].get('label'),
+                "unit": ""  # Add an empty unit for consistency
+            }
+            
+            log_with_props(logger, "info", f"Detected numerical data structure from extract_numerical_data",
+                          node=node_name,
+                          request_id=request_id,
+                          data_value=aggregation_data['value'],
+                          data_label=aggregation_data['label'])
+            
+            # Use the properly structured data object for the aggregation widget
+            aggregation_response = WidgetFormatter.format_response(
+                data=aggregation_data,  # Use the clean data object
+                query=state['query'],
+                widget_type="aggregation",  # Explicitly set to aggregation
+                fallback=sql_result_obj['output']  # Keep original text as fallback
+            )
+            
+            # Double-check the widget type in the response
+            log_with_props(logger, "info", f"Using explicitly set aggregation widget type",
+                          node=node_name,
+                          request_id=request_id,
+                          widget_type=aggregation_response.get('type'),
+                          data_value=aggregation_data['value'],
+                          data_label=aggregation_data['label'])
+            
+            # Additional log to verify the final widget type
+            log_with_props(logger, "info", f"Final widget type: {aggregation_response.get('type')}",
+                          node=node_name,
+                          request_id=request_id,
+                          widget_type=aggregation_response.get('type'),
+                          is_numerical_format=True)
+            
+            # Return immediately with the aggregation response
+            return {
+                **state,
+                'final_answer': aggregation_response
+            }
+        else:
+            # No numerical data found, fall back to text widget
+            log_with_props(logger, "info", f"Using text widget as fallback for unparseable output in {node_name}",
+                          node=node_name,
+                          request_id=request_id)
+            
+            text_response = WidgetFormatter.format_response(
+                data=sql_result_obj['output'],
+                query=state['query'],
+                widget_type="text"
+            )
+            
+            return {
+                **state,
+                'final_answer': text_response
+            }
+    
+    # Determine widget type based purely on data structure, not query text
+    should_be_table = False
+    
+    # First check if this is an aggregation result (single value with label)
+    is_aggregation = (
+        isinstance(data, list) and len(data) == 1 and
+        isinstance(data[0], dict) and 'value' in data[0] and 'label' in data[0]
+    )
+    
+    # Then check if it should be a table (any list of multi-column dicts)
+    if not is_aggregation and isinstance(data, list) and len(data) >= 1 and all(isinstance(row, dict) for row in data):
+        # Check if the first row has at least 2 columns (not just a value wrapper)
+        if isinstance(data[0], dict) and len(data[0]) >= 2:
+            should_be_table = True
+    
+    # Log the detection for debugging
+    log_with_props(logger, "info", f"Table widget detection for query: {state['query']}",
+                   node=node_name,
+                   request_id=request_id,
+                   is_aggregation=is_aggregation,
+                   should_be_table=should_be_table,
+                   data_row_count=len(data) if isinstance(data, list) else 0)
+        
+    log_with_props(logger, "info", f"Determining widget type for query: {state['query']}",
+                   node=node_name,
+                   request_id=request_id,
+                   should_be_table=should_be_table,
+                   is_aggregation=is_aggregation,
+                   data_length=len(data) if isinstance(data, list) else 0,
+                   data_fields=list(data[0].keys()) if isinstance(data, list) and data and isinstance(data[0], dict) else [])
+    
+    try:
+        # Format the result as a widget
+        log_with_props(logger, "info", f"Formatting query result as widget",
+                      node=node_name,
+                      request_id=request_id,
+                      data_length=len(data) if isinstance(data, list) else 0)
+        
+        # If it should be a table, explicitly set the widget type
+        # Data has already been serialized above, so we can use it directly
+        if should_be_table:
+            # Data is already serialized properly with DateTimeEncoder
+            serialized_data = data
+            
+            # Log the table data being used
+            log_with_props(logger, "info", f"Using serialized data for table widget",
+                        node=node_name,
+                        request_id=request_id,
+                        rows=len(serialized_data) if isinstance(serialized_data, list) else 0,
+                        columns=list(serialized_data[0].keys()) if isinstance(serialized_data, list) and serialized_data and isinstance(serialized_data[0], dict) else [])
+                
+            try:
+                # Attempt to format as table with explicit type
+                formatted_widget = WidgetFormatter.format_response(
+                    data=serialized_data,
+                    query=state['query'],
+                    widget_type="table"
+                )
+                
+                # Log successful table widget creation
+                log_with_props(logger, "info", f"Successfully created table widget",
+                              node=node_name,
+                              request_id=request_id,
+                              widget_type="table",
+                              data_rows=len(serialized_data) if isinstance(serialized_data, list) else 0)
+            except Exception as table_error:
+                # Log the error and fall back to auto-detection
+                log_with_props(logger, "error", f"Failed to create table widget: {str(table_error)}",
+                              node=node_name,
+                              request_id=request_id,
+                              error=str(table_error),
+                              exc_info=True)
+                
+                # Fall back to auto-detection
+                formatted_widget = WidgetFormatter.format_response(
+                    data=serialized_data,
+                    query=state['query']
+                )
+        else:
+            # Check for numerical data format (list with dictionary containing value and label)
+            # This is the pattern created by extract_numerical_data function
+            if (isinstance(data, list) and len(data) == 1 and
+                isinstance(data[0], dict) and 'value' in data[0] and 'label' in data[0]):
+                
+                log_with_props(logger, "info", f"Detected numerical data structure from extract_numerical_data",
+                              node=node_name,
+                              request_id=request_id,
+                              data_value=data[0].get('value'),
+                              data_label=data[0].get('label'))
+                
+                # Use just the dictionary, not the list, and specify aggregation widget type
+                formatted_widget = WidgetFormatter.format_response(
+                    data=data[0],  # Pass the dictionary item directly, not the list
+                    query=state['query'],
+                    widget_type="aggregation"  # Explicitly set to aggregation type
+                )
+                
+                # Log the explicitly set widget type
+                log_with_props(logger, "info", f"Using explicitly set aggregation widget type",
+                              node=node_name,
+                              request_id=request_id,
+                              widget_type="aggregation",
+                              data_value=data[0].get('value'),
+                              data_label=data[0].get('label'))
+            else:
+                # Otherwise let widget_type be auto-detected
+                formatted_widget = WidgetFormatter.format_response(
+                    data=data,
+                    query=state['query']
+                )
+                
+                # Log the auto-detected widget type for non-numerical data
+                log_with_props(logger, "info", f"Using auto-detected widget type",
+                              node=node_name,
+                              request_id=request_id,
+                              widget_type=formatted_widget.get('type', 'unknown'),
+                              data_sample=str(data[:1]) if isinstance(data, list) and data else "No data")
+        
+        # Log widget type for both normal and numerical data cases
+        log_with_props(logger, "info", f"Final widget type: {formatted_widget['type']}",
+                      node=node_name,
+                      request_id=request_id,
+                      widget_type=formatted_widget['type'],
+                      is_numerical_format=isinstance(data, list) and len(data) == 1 and
+                                         isinstance(data[0], dict) and 'value' in data[0] and 'label' in data[0])
+        
+        # Ensure widget type is preserved in the response
+        if formatted_widget['type'] != 'aggregation' and isinstance(data, list) and len(data) == 1 and \
+           isinstance(data[0], dict) and 'value' in data[0] and 'label' in data[0]:
+            # Force aggregation type if our special format was detected but widget type doesn't match
+            log_with_props(logger, "warning", f"Forcing widget type to aggregation for numerical data",
+                          node=node_name,
+                          request_id=request_id,
+                          original_widget_type=formatted_widget['type'])
+            
+            # Recreate with explicit widget type
+            formatted_widget = WidgetFormatter.format_response(
+                data=data[0],  # Pass the dictionary item directly, not the list
+                query=state['query'],
+                widget_type="aggregation"  # Force aggregation type
+            )
+        
+        return {
+            **state,
+            'final_answer': formatted_widget
+        }
+    except Exception as e:
+        # Log the error and fall back to auto-detection
+        log_with_props(logger, "error", f"Failed to format widget: {str(e)}",
+                      node=node_name,
+                      request_id=request_id,
+                      error=str(e),
+                      exc_info=True)
+        
+        # Create a prompt for the LLM as fallback
+        # Determine query type based on data structure
+        is_aggregation = False
+        is_grouped = False
+        
+        if isinstance(data, list) and data:
+            # Check for aggregation (typically single row with 1-2 columns)
+            is_aggregation = (len(data) == 1 and len(data[0].keys()) <= 2)
+            
+            # Check for grouped data (multiple rows with count/aggregate columns)
+            if len(data) > 1 and any(k for k in data[0].keys() if k.lower().startswith(('count', 'sum', 'avg', 'min', 'max'))):
+                is_grouped = True
+        
+        # Customize prompt based on data type
+        data_type_instruction = "This is tabular data. Format it in a clean, readable way for the user using markdown tables."
+        if is_aggregation:
+            data_type_instruction = "This is an aggregation result. Present it clearly with proper context."
+        elif is_grouped:
+            data_type_instruction = "This is grouped data with aggregations. Present it as a summary with key insights."
+            
+        prompt = f"""Based on the following SQL query and result, provide a natural language answer.
+        
+        Query: {state['query']}
+        Data: {data}
+        
+        {data_type_instruction}
+        
+        If the data is empty, mention that no records were found that match the criteria.
+        Provide any valuable insights visible in the data.
+        Use markdown formatting when appropriate for better readability.
+        """
+    
+        # Log LLM invocation
+        log_with_props(logger, "debug", f"Invoking LLM in {node_name}",
+                      node=node_name,
+                      request_id=request_id,
+                      model="gpt-4",
+                      prompt_length=len(prompt))
+        
+        # Measure LLM execution time - Add dedicated error handling for LLM invocation
+        try:
+            with log_execution_time(logger, "llm_invoke"):
+                response = llm.invoke(prompt)
+            
+            # Log response info
+            log_with_props(logger, "info", f"LLM response received",
+                          node=node_name,
+                          request_id=request_id,
+                          response_length=len(response.content) if response.content else 0)
+        except Exception as llm_error:
+            # Handle LLM errors gracefully
+            error_msg = str(llm_error)
+            log_with_props(logger, "error", f"LLM invocation failed in {node_name}",
+                          node=node_name,
+                          request_id=request_id,
+                          error=error_msg,
+                          exc_info=True)
+            
+            # Provide a fallback response with the error details
+            fallback_message = f"""Sorry, I encountered an issue while generating a response.
+            
+            The query was: {state['query']}
+            
+            Technical details: {error_msg}
+            
+            Please try again or contact support if this issue persists.
+            """
+            
+            # Create a mock response object with the fallback message
+            response = AIMessage(content=fallback_message)
+        
+        # Format the LLM response as a text widget
+        formatted_response = WidgetFormatter.format_response(
+            data=response.content,
+            query=state['query'],
+            widget_type="text"
+        )
+        
+        return {
+            **state,
+            'final_answer': formatted_response
+        }

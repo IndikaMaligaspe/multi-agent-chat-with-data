@@ -76,6 +76,36 @@ class WidgetFormatter:
         return formatted_data
     
     @staticmethod
+    def format_as_chart(data: Any, query: str = "", metadata: Optional[Dict] = None) -> Dict:
+        """
+        Format a Plotly chart configuration as a chart widget.
+        
+        Args:
+            data: The chart configuration dict returned by generate_chart_config()
+            query: The original user query for context
+            metadata: Additional analysis data or metadata
+            
+        Returns:
+            Dict with chart widget format
+        """
+        # Ensure we have a valid data object
+        if not isinstance(data, dict):
+            return WidgetFormatter.format_as_text(
+                f"Unable to render chart: invalid data format",
+                query
+            )
+        
+        return {
+            "type": "chart",
+            "data": data.get("plotly", {}),
+            "title": data.get("title", ""),
+            "fallback_table": data.get("fallback_table", []),
+            "fallback": f"Chart: {data.get('title', query)}",
+            "query": query,
+            "metadata": metadata
+        }
+    
+    @staticmethod
     def detect_widget_type(data: Any, query: str = "") -> str:
         """
         Detect the appropriate widget type based on data structure and query.
@@ -87,6 +117,14 @@ class WidgetFormatter:
         Returns:
             String widget type identifier.
         """
+        # Check for chart data structure
+        if isinstance(data, dict) and (
+            "chart_type" in data or
+            "plotly" in data or
+            (data.get("type") == "chart")
+        ):
+            return "chart"
+            
         query_lower = query.lower()
 
         # 1. Prioritize Confirmation Widgets (query-based intent)
