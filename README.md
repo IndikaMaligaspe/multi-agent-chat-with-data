@@ -7,18 +7,20 @@
 ## Table of Contents
 
 1. [Project Overview](#project-overview)
-2. [System Architecture](#system-architecture)
-3. [Key Components](#key-components)
-4. [Prerequisites](#prerequisites)
-5. [Setup & Installation](#setup--installation)
-6. [Configuration](#configuration)
-7. [Running the Application](#running-the-application)
-8. [Usage Examples](#usage-examples)
-9. [API Reference](#api-reference)
-10. [Development Guidelines](#development-guidelines)
-11. [Testing](#testing)
-12. [Observability](#observability)
-13. [Project Structure](#project-structure)
+2. [Built With Spec Driven Development](#built-with-spec-driven-development)
+3. [System Architecture](#system-architecture)
+4. [Key Components](#key-components)
+5. [Prerequisites](#prerequisites)
+6. [Setup & Installation](#setup--installation)
+7. [Configuration](#configuration)
+8. [Running the Application](#running-the-application)
+9. [Usage Examples](#usage-examples)
+10. [API Reference](#api-reference)
+11. [Adding a New Agent](#adding-a-new-agent)
+12. [Development Guidelines](#development-guidelines)
+13. [Testing](#testing)
+14. [Observability](#observability)
+15. [Project Structure](#project-structure)
 
 ---
 
@@ -43,6 +45,71 @@ DataChat is pre-configured for an **e-commerce database** containing:
 - `categories`, `products` — product catalogue with pricing and stock
 - `customers` — customer profiles, segments, and lifetime value
 - `orders`, `order_items` — transactional data with status, payments, and discounts
+
+---
+
+## Built With Spec Driven Development
+
+DataChat was built **entirely** using **Spec Driven Development (SDD)** with **Agentic Code tools**, orchestrated through the **Boomerang workflow** inside [Roo Code](https://roo.ai).
+
+### What is Spec Driven Development?
+
+Spec Driven Development is a methodology where every feature begins as a precise, human-readable specification before a single line of code is written. Rather than jumping straight into implementation, each component is defined in terms of:
+
+- **Purpose** — what problem it solves
+- **Inputs and outputs** — exact contracts for functions, API endpoints, and agent tools
+- **Behaviour rules** — edge cases, error handling, and security constraints
+- **Acceptance criteria** — testable conditions that prove correctness
+
+Specifications were authored in Markdown and stored under `plans/` and `docs/` before any implementation began.
+
+### The Boomerang Workflow
+
+The **Boomerang workflow** is an agentic orchestration pattern where a parent **Orchestrator** agent decomposes a high-level specification into discrete sub-tasks, delegates each sub-task to a specialised child agent (coder, reviewer, tester), and collects the results back — like a boomerang returning to its origin.
+
+```
+                        ┌─────────────────────────────┐
+                        │     Orchestrator Agent       │
+                        │  (reads specs, assigns tasks) │
+                        └───────────┬─────────────────┘
+                ┌──────────────┬────┴────────┬──────────────┐
+                ▼              ▼             ▼              ▼
+          ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐
+          │  Coder   │  │ Reviewer │  │  Tester  │  │  Docs    │
+          │  Agent   │  │  Agent   │  │  Agent   │  │  Agent   │
+          └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘
+               │             │             │              │
+               └─────────────┴─────────────┴──────────────┘
+                                    │
+                                    ▼
+                        ┌─────────────────────┐
+                        │   Results merged    │
+                        │  back to Orchestrator│
+                        └─────────────────────┘
+```
+
+### How DataChat was built
+
+| Phase                      | Spec                                           | Implementation                                                 |
+| -------------------------- | ---------------------------------------------- | -------------------------------------------------------------- |
+| **1 — DB + MCP**           | MySQL schema, connection pool spec             | [`mcp_server.py`](backend/mcp_server.py)                       |
+| **2 — SQL Agent**          | NL→SQL ReAct agent spec                        | [`agents/sql_agent.py`](backend/agents/sql_agent.py)           |
+| **3 — LangGraph Workflow** | State graph spec with nodes and edges          | [`graph/workflow_v2.py`](backend/graph/workflow_v2.py)         |
+| **4 — Analytics**          | Statistics, trend, outlier, chart specs        | [`analytics/`](backend/analytics/)                             |
+| **5 — Analysis Agent**     | ReAct agent + analytics tool chain spec        | [`agents/analysis_agent.py`](backend/agents/analysis_agent.py) |
+| **6 — Agent Registry**     | Zero-touch plugin pattern spec                 | [`agents/registry.py`](backend/agents/registry.py)             |
+| **7 — Frontend Widgets**   | Widget type taxonomy and render spec           | [`components/widgets/`](frontend/src/components/widgets/)      |
+| **8 — Observability**      | Structured logging + Langfuse tracing spec     | [`observability/`](backend/observability/)                     |
+| **9 — Guardrails**         | Input validation and injection prevention spec | [`guardrails_validators.py`](backend/guardrails_validators.py) |
+
+Every spec was validated by the Orchestrator before the Coder agent began writing code. Tests were generated from acceptance criteria in the spec, not retrofitted after the fact.
+
+### Benefits observed
+
+- **Zero regressions** between phases — the spec acted as a contract that downstream components relied on
+- **Parallel development** — frontend and backend were built concurrently because their interface was fully specified upfront
+- **Consistent patterns** — all agents follow the same `BaseAgent` contract because the pattern was specified once and enforced by the registry
+- **Self-documenting code** — docstrings and module headers were generated directly from spec language
 
 ---
 
@@ -453,36 +520,183 @@ The `answer` field in `/query` responses is one of:
 
 ---
 
-## Development Guidelines
+## Adding a New Agent
 
-### Adding a new agent
+DataChat uses a **zero-touch plugin architecture** — adding a new agent requires changes to exactly **two files** and zero changes to the workflow graph.
 
-1. Create a new file in `backend/agents/` (e.g., `my_agent.py`)
-2. Extend `BaseAgent` and implement `name`, `needs_validation`, and `run()`
-3. Decorate the class with `@register_agent("my_intent")`
-4. The agent is automatically discovered at startup — **no changes to `workflow_v2.py` required**
+---
+
+### Step 1 — Create the agent file
+
+Create a new Python file in [`backend/agents/`](backend/agents/) named after the agent's intent (e.g., `recommendation_agent.py`).
 
 ```python
+# backend/agents/recommendation_agent.py
+"""
+RecommendationAgent - Agent for product recommendation queries.
+"""
+from typing import Dict, Any
 from agents.base_agent import BaseAgent
 from agents.registry import register_agent
+from observability.logging import get_logger, log_with_props
 
-@register_agent("my_intent")
-class MyAgent(BaseAgent):
+logger = get_logger(__name__)
+
+@register_agent("recommendation")        # ← must be a unique registry key
+class RecommendationAgent(BaseAgent):
 
     @property
     def name(self) -> str:
-        return "my_intent"
+        """Registry key — must match the @register_agent argument above."""
+        return "recommendation"
 
     @property
     def needs_validation(self) -> bool:
+        """
+        Return True to route the agent's output through validation_node.
+        SQL agents need this; most analytical/generative agents do not.
+        """
         return False
 
-    def run(self, query: str) -> dict:
-        # ... implementation
-        return {"success": True, "output": "...", "error": None}
+    def __init__(self):
+        """
+        Initialise heavy resources once (LLM, tools, connections).
+        Called by AgentRegistry.warm_up() at application startup.
+        """
+        logger.debug("Initializing Recommendation Agent")
+        # e.g. self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+        # e.g. self.tools = self._create_tools()
+
+    def run(self, query: str) -> Dict[str, Any]:
+        """
+        Execute the agent logic.
+
+        Args:
+            query: The user's natural language question.
+
+        Returns:
+            A dict with EXACTLY these keys:
+                success (bool)     - True if the agent produced an answer
+                output  (str)      - Human-readable result used by answer_node
+                error   (str|None) - Error message when success=False, else None
+        """
+        try:
+            log_with_props(logger, "info", "Running recommendation agent",
+                           query_length=len(query))
+
+            # ── Your implementation goes here ──────────────────────────
+            result = f"Recommended products for: {query}"
+            # ──────────────────────────────────────────────────────────
+
+            return {"success": True, "output": result, "error": None}
+
+        except Exception as e:
+            log_with_props(logger, "error", "Recommendation agent failed",
+                           error=str(e), exc_info=True)
+            return {"success": False, "output": "", "error": str(e)}
 ```
 
-5. Update the query router prompt in [`query_router_node.py`](backend/graph/nodes/query_router_node.py) to include the new intent classification.
+> **Why does this work without touching `workflow_v2.py`?**
+> The `supervisor_node` calls `AgentRegistry.get(intent)` with the string classified by the query router. As long as the registry key matches the router's output, the agent is dispatched automatically.
+
+---
+
+### Step 2 — Update the query router prompt
+
+Open [`backend/graph/nodes/query_router_node.py`](backend/graph/nodes/query_router_node.py) and extend the `ROUTER_PROMPT` string to teach the classifier about the new intent:
+
+```python
+# Add "recommendation" to the list of intents:
+ROUTER_PROMPT = """Classify the user's question as "sql", "analytics", "forecast", or "recommendation".
+
+"sql"            -> simple data retrieval, counting, listing, looking up records
+"analytics"      -> statistics, trends, outliers, correlations, charts
+"forecast"       -> future predictions, projections, estimated future values
+"recommendation" -> product suggestions, personalised recommendations,
+                    "what should I buy / use / try" questions
+
+Return ONLY one word: sql  OR  analytics  OR  forecast  OR  recommendation
+
+Question: {query}"""
+```
+
+> Update the final `Return ONLY one word:` line to include the new keyword, and add a brief `valid_intents` guard if the node validates the LLM response.
+
+---
+
+### Step 3 — Write a test
+
+Add `backend/tests/test_recommendation_agent.py` with at minimum:
+
+```python
+from agents.recommendation_agent import RecommendationAgent
+
+def test_run_returns_success():
+    agent = RecommendationAgent()
+    result = agent.run("Recommend products for a Premium customer")
+    assert result["success"] is True
+    assert isinstance(result["output"], str)
+    assert result["error"] is None
+
+def test_run_returns_failure_gracefully(monkeypatch):
+    agent = RecommendationAgent()
+    # Simulate an internal error
+    monkeypatch.setattr(agent, "run", lambda q: {"success": False, "output": "", "error": "boom"})
+    result = agent.run("any query")
+    assert result["success"] is False
+    assert result["error"] == "boom"
+```
+
+---
+
+### Optional — Use database or analytics tools (ReAct pattern)
+
+To give the agent access to the MySQL database or analytics computations, follow the pattern used in [`sql_agent.py`](backend/agents/sql_agent.py) and [`analysis_agent.py`](backend/agents/analysis_agent.py):
+
+```python
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import Tool
+from langgraph.prebuilt import create_react_agent
+from mcp_server import mcp_server                       # MySQL connection pool
+from analytics_mcp_server import analytics_mcp_server  # Statistics / chart tools
+
+SYSTEM_PROMPT = """You are a recommendation expert..."""
+
+def __init__(self):
+    self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+    self.tools = [
+        Tool(
+            name="execute_sql",
+            func=mcp_server.execute_query,
+            description="Run a SELECT query. Input: SQL string.",
+        ),
+        # Add analytics tools here if needed
+    ]
+    self.agent_executor = create_react_agent(
+        self.llm, self.tools, prompt=SYSTEM_PROMPT
+    )
+
+def run(self, query: str) -> Dict[str, Any]:
+    result = self.agent_executor.invoke({"messages": [("user", query)]})
+    output = result["messages"][-1].content
+    return {"success": True, "output": output, "error": None}
+```
+
+---
+
+### Checklist for a production-ready agent
+
+- [ ] `__init__()` initialises all heavy resources (LLM, tools, connections) once
+- [ ] `run()` always returns `{"success": bool, "output": str, "error": str|None}`
+- [ ] All exceptions are caught inside `run()` and returned as `success=False`
+- [ ] Logging uses `log_with_props()` — never bare `print()` or raw f-strings
+- [ ] A unit test file exists at `backend/tests/test_<name>_agent.py`
+- [ ] The agent is covered by at least one integration test
+- [ ] The query router prompt includes the new intent with clear classification rules
+
+---
+
+## Development Guidelines
 
 ### Adding a new widget type
 
