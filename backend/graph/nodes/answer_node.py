@@ -88,10 +88,24 @@ def answer_node(state: AgentState) -> AgentState:
         intent = state.get('intent', 'sql')
         agent_name = state.get('agent_name', intent)
         
-        # Phase 7: Only use agent_result, legacy fallbacks removed
+        # Try agent_result first, then fall back to legacy fields if needed
         if state.get("agent_result") and len(state["agent_result"]) > 0:
             result_obj = state["agent_result"][-1]
             log_with_props(logger, "info", "answer_node: reading from agent_result",
+                          node=node_name,
+                          request_id=request_id,
+                          agent_name=agent_name)
+        # Fall back to analysis_result for analytics intent
+        elif agent_name == "analytics" and state.get("analysis_result") and len(state["analysis_result"]) > 0:
+            result_obj = state["analysis_result"][-1]
+            log_with_props(logger, "info", "answer_node: falling back to analysis_result",
+                          node=node_name,
+                          request_id=request_id,
+                          agent_name=agent_name)
+        # Fall back to sql_result for sql intent
+        elif agent_name == "sql" and state.get("sql_result") and len(state["sql_result"]) > 0:
+            result_obj = state["sql_result"][-1]
+            log_with_props(logger, "info", "answer_node: falling back to sql_result",
                           node=node_name,
                           request_id=request_id,
                           agent_name=agent_name)

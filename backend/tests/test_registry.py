@@ -9,6 +9,7 @@ import sys
 import os
 import pytest
 from typing import Dict, Any
+from unittest.mock import patch, MagicMock
 
 # Add the parent directory to sys.path to allow imports
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -30,7 +31,9 @@ class TestAgentRegistry:
         assert "forecast" in keys, "Forecast agent not registered"
         assert len(keys) == 3, f"Expected 3 agents, got {len(keys)}: {keys}"
 
-    def test_get_agent_class(self):
+    @patch('agents.sql_agent.create_react_agent', return_value=MagicMock())
+    @patch('agents.sql_agent.ChatOpenAI', return_value=MagicMock())
+    def test_get_agent_class(self, mock_llm, mock_react):
         """Test that we can get agent classes from the registry."""
         # Get the SQL agent class
         sql_agent_cls = AgentRegistry.get("sql")
@@ -75,7 +78,9 @@ class TestAgentRegistry:
         with pytest.raises(RuntimeError):
             AgentRegistry.get_instance("sql")
 
-    def test_warmup_and_get_instance(self):
+    @patch('agents.sql_agent.create_react_agent', return_value=MagicMock())
+    @patch('agents.sql_agent.ChatOpenAI', return_value=MagicMock())
+    def test_warmup_and_get_instance(self, mock_llm, mock_react):
         """Test warm_up and get_instance."""
         # First, warm up the registry
         AgentRegistry.warm_up()

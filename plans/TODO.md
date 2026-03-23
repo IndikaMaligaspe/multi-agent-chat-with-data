@@ -1,395 +1,582 @@
-# Analysis Agent — Implementation TODO
+# Fix Plan: "List the top 10 customers by total order value"
 
-> Reference: [`plans/analysis_agent_design.md`](./analysis_agent_design.md)
-> Pattern: **Option B — plain Python class wrapper** (no Anthropic MCP SDK)
-> Future cycle: a dedicated sprint will migrate Option B → proper Anthropic MCP server
-> Base branch: `feature/analyzer_agent` (already created)
+## Summary
+
+Three root causes prevent this query from returning real data.
+This document provides exact, file-level instructions for Code mode to fix them
+in order of ascending risk.
+
+> **Architecture note:** The project already owns a thread-safe MySQL connection pool
+> in [`backend/mcp_server.py`](../backend/mcp_server.py) (singleton `mcp_server`).
+> The correct SQL agent implementation wraps that pool with LangChain `Tool` objects
+> and drives them with `create_react_agent` from `langgraph.prebuilt`.
+> **No new pip packages are required.**
 
 ---
 
-## Git Branch & Sprint Strategy
+## Root Cause Map
 
-Each phase is one **sprint**. Create a branch off `feature/analyzer_agent` at the start of each sprint and merge back via PR before starting the next.
+| #   | Severity                     | File                                     | Symptom                                                                                             |
+| --- | ---------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 1   | Low – crashes on Pydantic v2 | `backend/main.py`                        | `error: str = None` raises `PydanticUserError` in Pydantic v2                                       |
+| 2   | Medium – silent wrong key    | `backend/graph/nodes/validation_node.py` | reads `sql_result` but supervisor writes to `agent_result` → always empty dict → `is_valid = False` |
+| 3   | High – mock placeholder      | `backend/agents/sql_agent.py`            | `run()` always returns `[{"id": 1, "name": "Test"}]` regardless of query                            |
 
-| Phase      | Sprint branch                       | Goal                                               |
-| ---------- | ----------------------------------- | -------------------------------------------------- |
-| 0          | `feature/phase-0-setup`             | Dependencies, tooling verified                     |
-| 1          | `feature/phase-1-pure-analytics`    | All 5 pure-function files + unit tests green       |
-| 2          | `feature/phase-2-analytics-wrapper` | Python class wrapper callable from agent           |
-| 3          | `feature/phase-3-analysis-agent`    | ReAct agent runs 7 tools end-to-end                |
-| 4          | `feature/phase-4-workflow`          | LangGraph router + analysis node wired             |
-| 5          | `feature/phase-5-api`               | `/analyze` endpoint live, Langfuse traces visible  |
-| 6          | `feature/phase-6-frontend-chart`    | ChartWidget renders Plotly in UI                   |
-| 7          | `feature/phase-7-integration-tests` | All smoke tests pass                               |
-| 8          | `feature/phase-8-docs`              | Docs, PR, cycle closed                             |
-| _(future)_ | `feature/phase-mcp-migration`       | Convert Python wrapper → real Anthropic MCP server |
+Fix in the order listed (1 → 2 → 3) because each fix is a prerequisite for
+validating the next.
 
-**Branch commands for each sprint:**
+---
 
-```bash
-# Start sprint N
-git checkout feature/analyzer_agent
-git pull
-git checkout -b feature/phase-N-name
+## Architecture Flow (after fixes)
 
-# End sprint N — merge back
-git checkout feature/analyzer_agent
-git merge --no-ff feature/phase-N-name
+```mermaid
+graph LR
+    A[User Query] --> B[query_router_node]
+    B -->|intent=sql| C[supervisor_node]
+    C -->|agent_result written| D{needs_validation?}
+    D -->|True| E[validation_node reads agent_result]
+    D -->|False| F[answer_node]
+    E --> F
+    F --> G[feedback_node]
+    G -->|accept| H[END]
+    G -->|improve| I[improve_answer_node]
+    G -->|fail| J[error_end_node]
 ```
 
 ---
 
-## Phase 0 — Setup
-
-- [ ] **0.1** Create sprint branch: `git checkout -b feature/phase-0-setup` from `feature/analyzer_agent`
-- [ ] **0.2** Add Python dependencies to [`requirements.txt`](../requirements.txt):
-  ```
-  scipy>=1.12
-  numpy>=1.26
-  plotly>=5.20
-  ```
-- [ ] **0.3** Add frontend dependencies to [`frontend/package.json`](../frontend/package.json):
-  ```json
-  "plotly.js": "^2.30.0",
-  "react-plotly.js": "^2.6.0"
-  ```
-- [ ] **0.4** Run `pip install -r requirements.txt` and `npm install` inside `frontend/` to verify no conflicts
-
----
-
-- [ ] **0.5** Merge `feature/phase-0-setup` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 1 — Pure Analytics Functions
-
-> **Sprint branch:** `feature/phase-1-pure-analytics`
-> All files in `backend/analytics/`. No LangChain imports, no DB imports. Unit-testable in isolation.
-> Sprint done when: `pytest backend/tests/test_analytics.py` passes with zero DB connections.
-
-- [ ] **1.0** `git checkout -b feature/phase-1-pure-analytics`
-- [ ] **1.1** Create `backend/analytics/__init__.py`
-  - Export all public functions from sub-modules
-  - Add module docstring explaining MCP-READY strategy
-
-- [ ] **1.2** Create `backend/analytics/statistics.py`
-  - Implement `compute_descriptive_stats(data, column, group_by=None)`
-    - Compute: count, mean, median, std, min, max, p25, p75 using `statistics` stdlib + `numpy`
-    - When `group_by` is given, return per-group breakdown in `"groups"` dict
-    - Return schema: `{column, group_by, overall: {...}, groups: {...}}`
-  - Implement `compute_correlation(data, col_x, col_y)`
-    - Compute Pearson r using `scipy.stats.pearsonr`
-    - Derive r_squared and map r to human `interpretation` ("strong positive", etc.)
-    - Return schema: `{col_x, col_y, r, r_squared, interpretation, n}`
-  - Add `# MCP-READY` comment above each function
-
-- [ ] **1.3** Create `backend/analytics/trends.py`
-  - Implement `compute_trend(data, date_col, value_col, period="month")`
-    - Parse date strings to `datetime.date` objects
-    - Aggregate by period (day/week/month/quarter) using dict grouping
-    - Fit linear regression via `scipy.stats.linregress`
-    - Return `{date_col, value_col, period, direction, slope_per_period, r_squared, series}`
-  - Implement `compute_forecast(data, date_col, value_col, periods_ahead=3, period="month")`
-    - Re-use `compute_trend` internally
-    - Project `periods_ahead` future periods using slope + intercept
-    - Return `{historical, forecast, method, confidence}`
-    - Set confidence: "high" if r_squared>0.8, "medium" if >0.5, else "low"
-  - Add `# MCP-READY` comment above each function
-
-- [ ] **1.4** Create `backend/analytics/outliers.py`
-  - Implement `detect_outliers_iqr(data, column, id_col="id")`
-    - Compute Q1, Q3, IQR; fences = Q1-1.5×IQR, Q3+1.5×IQR
-    - Return `{column, method, q1, q3, iqr, lower_fence, upper_fence, outlier_count, outlier_pct, outliers}`
-    - Each outlier entry: `{id, value, direction}`
-  - Implement `detect_outliers_zscore(data, column, id_col="id", threshold=3.0)`
-    - Compute mean, std; flag rows where `|z| > threshold`
-    - Return `{column, method, mean, std, threshold, outlier_count, outlier_pct, outliers}`
-    - Each outlier entry: `{id, value, z_score, direction}`
-  - Add `# MCP-READY` comment above each function
-
-- [ ] **1.5** Create `backend/analytics/chart_config.py`
-  - Implement `generate_chart_config(data, chart_type, x_col, y_col, title=None, color_col=None, orientation="v")`
-  - Support chart types: `bar`, `line`, `scatter`, `pie`, `histogram`, `box`
-  - Build Plotly-compatible `data` (traces) and `layout` objects as plain dicts
-  - Include `fallback_table` key (raw `[{x_col: ..., y_col: ...}]` list) for graceful degradation
-  - Return `{chart_type, title, plotly: {data, layout}, fallback_table}`
-  - Add `# MCP-READY` comment
-
-- [ ] **1.6** Write unit tests in `backend/tests/test_analytics.py` (one test per function):
-  - Use small in-memory datasets (no DB connection required)
-  - Verify output dict keys match the specified schemas
-  - Test edge cases: empty list, single-row list, all-same-value column
-
-- [ ] **1.X** Merge `feature/phase-1-pure-analytics` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 2 — Analytics Python Wrapper
-
-> **Sprint branch:** `feature/phase-2-analytics-wrapper`
-> **⚠️ IMPORTANT — What this is NOT:**
-> This is **not** an Anthropic MCP server. It does **not** use the `mcp` package, `fastmcp`, `stdio` transport, or any MCP SDK. It is a plain Python class that wraps the analytics functions — identical in style to the existing [`mcp_server.py`](../backend/mcp_server.py) which is also a plain Python class despite its name.
->
-> **What this IS:**
-> A thin Python class (`AnalyticsMCPServer`) that the `AnalysisAgent` calls directly via `analytics_mcp_server.method()`. The class name and `# MCP-MIGRATION:` comments are forward-looking documentation only — they do not implement any protocol.
->
-> **Future sprint `feature/phase-mcp-migration`** will convert this class to a real Anthropic MCP server using the MCP SDK. That migration will not change `analytics/` pure functions at all.
->
-> Sprint done when: `AnalysisAgent` can import and call all 5 wrapper methods without errors.
-
-- [ ] **2.0** `git checkout -b feature/phase-2-analytics-wrapper`
-- [ ] **2.1** Create `backend/analytics_mcp_server.py`
-  - Define class `AnalyticsMCPServer` — **plain Python class, no MCP SDK, no imports from `mcp` package**
-  - Mirror the structure of [`mcp_server.py`](../backend/mcp_server.py) exactly: same logging style, same `{success, result, error}` return envelope
-  - Implement 5 public methods (each wraps one or two pure analytics functions):
-    - `compute_stats(data, column, group_by=None) → {success, result, error}`
-    - `compute_trend(data, date_col, value_col, period="month") → {success, result, error}`
-    - `compute_forecast(data, date_col, value_col, periods_ahead=3, period="month") → {success, result, error}`
-    - `detect_outliers(data, column, method="iqr", id_col="id", zscore_threshold=3.0) → {success, result, error}`
-    - `generate_chart(data, chart_type, x_col, y_col, title=None, color_col=None) → {success, result, error}`
-  - Each method must:
-    - Log entry with `log_with_props` (match style of `mcp_server.py`)
-    - Wrap call in `try/except` and return `{success: False, error: str(e)}` on failure
-    - Use `log_execution_time` context manager
-    - Include a `# MCP-MIGRATION: future @mcp.tool("method_name") signature` comment — documentation only
-  - Create module-level singleton: `analytics_mcp_server = AnalyticsMCPServer()`
-  - **Do not** add `mcp` to `requirements.txt` — this phase has zero MCP dependencies
-- [ ] **2.X** Merge `feature/phase-2-analytics-wrapper` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 3 — Analysis Agent
-
-> **Sprint branch:** `feature/phase-3-analysis-agent`
-> Sprint done when: `AnalysisAgent().run("what is the average order value?")` returns a valid dict with `success=True` in a local test script.
-
-- [ ] **3.0** `git checkout -b feature/phase-3-analysis-agent`
-- [ ] **3.1** Create `backend/agents/analysis_agent.py`
-  - Define class `AnalysisAgent` (same constructor signature as `SQLAgent`)
-  - `__init__`: initialise `ChatOpenAI(model="gpt-4o", temperature=0)` (GPT-4o for better reasoning)
-  - `_create_tools()` → return list of 7 `Tool` objects:
-
-    | Tool name          | Calls                                        | Input args                                        |
-    | ------------------ | -------------------------------------------- | ------------------------------------------------- |
-    | `get_schema`       | `mcp_server.get_schema(table)`               | `table: str`                                      |
-    | `execute_sql`      | `mcp_server.execute_query(query)`            | `query: str`                                      |
-    | `compute_stats`    | `analytics_mcp_server.compute_stats(...)`    | `data_json, column, group_by=""`                  |
-    | `compute_trend`    | `analytics_mcp_server.compute_trend(...)`    | `data_json, date_col, value_col, period="month"`  |
-    | `compute_forecast` | `analytics_mcp_server.compute_forecast(...)` | `data_json, date_col, value_col, periods_ahead=3` |
-    | `detect_outliers`  | `analytics_mcp_server.detect_outliers(...)`  | `data_json, column, method="iqr"`                 |
-    | `generate_chart`   | `analytics_mcp_server.generate_chart(...)`   | `data_json, chart_type, x_col, y_col, title=""`   |
-
-  - Analytics tool functions accept `data_json: str` (JSON string), parse with `json.loads` internally
-  - Each tool wrapper must log entry/exit and errors (same pattern as [`sql_agent.py`](../backend/agents/sql_agent.py))
-  - `_create_agent()`: call `create_react_agent(model=self.llm, tools=self.tools, prompt=ANALYSIS_SYSTEM_PROMPT)`
-  - `run(query: str) → Dict[str, Any]`:
-    - Invoke agent
-    - Extract `final_answer` text from last AI message
-    - Extract `chart_config` from last `generate_chart` tool result (if any)
-    - Extract `analysis_data` from last `compute_*` tool result (if any)
-    - Return `{success, output, analysis_data, chart_config, full_trace}`
-
-- [ ] **3.2** Define `ANALYSIS_SYSTEM_PROMPT` constant in `analysis_agent.py`
-  - Include full schema descriptor and analytical workflow instructions
-  - Keep it as a module-level constant so it can be tuned without touching agent logic
-
-- [ ] **3.X** Merge `feature/phase-3-analysis-agent` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 4 — Extend LangGraph Workflow
-
-> **Sprint branch:** `feature/phase-4-workflow`
-> Sprint done when: `POST /query "show me revenue trend"` routes to `analysis_node` and returns a structured response (verified in logs).
-
-- [ ] **4.0** `git checkout -b feature/phase-4-workflow`
-- [ ] **4.1** Extend `AgentState` in [`backend/graph/workflow.py`](../backend/graph/workflow.py)
-  - Add `intent: str` field (default `"sql"`)
-  - Add `analysis_result: Annotated[List[Dict[str, Any]], operator.add]` field
-  - Ensure existing fields are unchanged (backwards-compatible)
-
-- [ ] **4.2** Implement `query_router_node(state: AgentState) → AgentState`
-  - Use `ChatOpenAI(model="gpt-4o-mini", temperature=0)` for fast classification
-  - Build prompt: classify query as `"sql"` or `"analytics"` (one-word response)
-  - Parse response; default to `"sql"` on any parse error
-  - Set `state['intent']` and return updated state
-  - Log classification result and confidence
-
-- [ ] **4.3** Implement `analysis_node(state: AgentState) → AgentState`
-  - Mirror the existing `sql_node` structure exactly
-  - Import `AnalysisAgent` inside the function (same lazy-import pattern)
-  - Append result to `state['analysis_result']` list
-
-- [ ] **4.4** Update `answer_node(state: AgentState)` to handle both intents
-  - Check `state.get('intent', 'sql')`
-  - For `"analytics"`: read from `state['analysis_result'][-1]` instead of `sql_result`
-  - If `analysis_result` contains `chart_config`, call `WidgetFormatter.format_as_chart()`
-  - Keep all existing SQL-path logic unchanged
-
-- [ ] **4.5** Update `create_workflow()`:
-  - Change entry point from `'sql_agent'` to `'query_router'`
-  - Add `query_router` node
-  - Add `analysis_agent` node
-  - Add conditional edges from `query_router` → `{sql: sql_agent, analytics: analysis_agent}`
-  - Add edge `analysis_agent → answer`
-  - Update initial state dict in `trace_agent_run` to include `intent: ""` and `analysis_result: []`
-
-- [ ] **4.X** Merge `feature/phase-4-workflow` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 5 — Extend Backend API
-
-> **Sprint branch:** `feature/phase-5-api`
-> Sprint done when: `curl -X POST /analyze -d '{"query":"..."}'` returns `200` with `chart_config` populated and Langfuse shows a separate "DataChat Analysis" trace.
-
-- [ ] **5.0** `git checkout -b feature/phase-5-api`
-- [ ] **5.1** Add `AnalyzeRequest` and `AnalyzeResponse` Pydantic models to [`backend/main.py`](../backend/main.py)
-  - `AnalyzeRequest`: `query: str`, `context: Optional[Dict[str, Any]] = None`
-  - `AnalyzeResponse`: `success, answer, chart_config, analysis_metadata, error, trace_id`
-
-- [ ] **5.2** Add `POST /analyze` endpoint to `main.py`
-  - Follow identical error-handling pattern as `POST /query`
-  - Call `trace_analysis_run(request.query)` (to be created in step 5.3)
-  - Extract `final_answer` and `chart_config` from result
-  - Return `AnalyzeResponse`
-  - Add `log_with_props` calls for entry, validation, execution, and response
-
-- [ ] **5.3** Add `trace_analysis_run(query: str)` to [`backend/observability/tracing.py`](../backend/observability/tracing.py)
-  - Decorate with `@observe(name="DataChat Analysis")`
-  - Pre-set `intent = "analytics"` in initial workflow state
-  - Add Langfuse tag `query_type: "analysis"` to differentiate traces
-  - Mirror all logging from existing `trace_agent_run`
-
-- [ ] **5.X** Merge `feature/phase-5-api` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 6 — Extend Widget System
-
-> **Sprint branch:** `feature/phase-6-frontend-chart`
-> Sprint done when: a chart query in the chat UI renders a Plotly chart (not just a text response).
-
-- [ ] **6.0** `git checkout -b feature/phase-6-frontend-chart`
-- [ ] **6.1** Add `format_as_chart(data, query, metadata)` static method to `WidgetFormatter` in [`backend/widget_formatter.py`](../backend/widget_formatter.py)
-  - Input `data` is the dict returned by `generate_chart_config`
-  - Return `{type: "chart", data: plotly_config, title, fallback_table, fallback, query}`
-  - Update `detect_widget_type()` to recognise chart data and return `"chart"`
-
-- [ ] **6.2** Create `frontend/src/components/widgets/ChartWidget.js`
-  - Import `Plot` from `react-plotly.js`
-  - Accept props: `data` (Plotly traces), `layout`, `title`, `fallback_table`
-  - Render `<Plot data={data} layout={layout} />`
-  - Fall back to a `<TableWidget>` rendering of `fallback_table` if Plotly data is empty
-  - Add responsive sizing: `useResizeHandler={true}` and `style={{width: "100%"}}`
-
-- [ ] **6.3** Create `frontend/src/components/widgets/ChartWidget.css`
-  - Style chart container, title, fallback section
-  - Use same spacing/border conventions as `TableWidget.css`
-
-- [ ] **6.4** Register `ChartWidget` in [`frontend/src/components/widgets/WidgetRegistry.js`](../frontend/src/components/widgets/WidgetRegistry.js)
-  - Import `ChartWidget`
-  - Add `chart: ChartWidget` to the registry map
-
-- [ ] **6.5** Update `frontend/src/services/api.js` to add `analyzeQuery(query, context)` function
-  - `POST /analyze` with `{query, context}` body
-  - Return full response including `chart_config`
-  - Handle errors consistently with existing `sendQuery()`
-
-- [ ] **6.X** Merge `feature/phase-6-frontend-chart` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 7 — Integration Testing
-
-> **Sprint branch:** `feature/phase-7-integration-tests`
-> Sprint done when: all 4 smoke test scenarios pass and Langfuse shows correct trace tags.
-
-- [ ] **7.0** `git checkout -b feature/phase-7-integration-tests`
-- [ ] **7.1** Manual smoke tests via `curl` or Postman:
-  - `POST /query` with `"list all customers"` → still returns table widget (SQL path unchanged)
-  - `POST /query` with `"show me the trend in monthly revenue"` → routes to analytics, returns chart
-  - `POST /analyze` with `"find outlier orders by total_amount"` → returns outlier data
-  - `POST /analyze` with `"what is the correlation between price and quantity sold?"` → returns correlation stats
-
-- [ ] **7.2** Verify Langfuse traces:
-  - `/query` traces tagged `query_type: analytics` vs `query_type: sql` correctly
-  - `/analyze` traces tagged `query_type: analysis`
-  - All 7 tool calls visible in trace tree for analysis queries
-
-- [ ] **7.3** Frontend integration test:
-  - Send an analytics query through the chat UI
-  - Verify `ChartWidget` renders (Plotly chart visible)
-  - Verify fallback table shows if chart data is missing
-
-- [ ] **7.4** Edge case tests:
-  - Analytics query on empty table → graceful "no data" message
-  - `compute_forecast` with < 3 data points → returns error in `result`, not crash
-  - `query_router` classifying ambiguous query → defaults to `"sql"`, no error
-
-- [ ] **7.X** Merge `feature/phase-7-integration-tests` → `feature/analyzer_agent` via PR
-
----
-
-## Phase 8 — Documentation & Cleanup
-
-> **Sprint branch:** `feature/phase-8-docs`
-> Sprint done when: PR from `feature/analyzer_agent` → `main` is open and reviewed.
-
-- [ ] **8.0** `git checkout -b feature/phase-8-docs`
-- [ ] **8.1** Add docstrings to every new function and class (Google-style)
-- [ ] **8.2** Add `# MCP-MIGRATION:` comments to every method in `analytics_mcp_server.py` documenting the future `@mcp.tool` signature
-- [ ] **8.3** Update [`docs/datachat_consolidated_documentation.md`](../docs/datachat_consolidated_documentation.md) with:
-  - New architecture diagram
-  - Description of analysis agent and its tools
-  - Description of `POST /analyze` endpoint
-  - Widget type reference (add `chart`)
-- [ ] **8.4** Update top-level `README.md` (if it exists) with the new `/analyze` endpoint
-- [ ] **8.5** Create `backend/tests/test_analysis_agent.py` with integration test stubs (mock DB calls)
-- [ ] **8.6** Open PR from `feature/phase-8-docs` → `feature/analyzer_agent` then final PR `feature/analyzer_agent` → `main`
-- [ ] **8.7** Note in PR description: Phase 2 used a **plain Python class wrapper** — future sprint `feature/phase-mcp-migration` will upgrade to proper Anthropic MCP server
-
----
-
-## Dependency Map
-
-```
-Phase 0 (Setup)
-  └── Phase 1 (Pure Functions)
-        └── Phase 2 (MCP Server)
-              └── Phase 3 (Analysis Agent)
-                    ├── Phase 4 (Workflow)
-                    │     └── Phase 5 (API)
-                    └── Phase 6 (Frontend Widget)
-                          └── Phase 7 (Integration Tests)
-                                └── Phase 8 (Docs)
+## Fix 1 – Pydantic v2 Type Annotation (`backend/main.py`)
+
+### Problem
+
+```python
+# Line 66-67 in main.py  — BROKEN in Pydantic v2
+class QueryResponse(BaseModel):
+    error: str = None       # ← PydanticUserError: str cannot have default None
+    trace_id: str = None    # ← same issue
 ```
 
-Phases 5 and 6 can be developed in parallel after Phase 4 is complete.
+Pydantic v2 requires `Optional[str]` (or `str | None`) whenever `None` is the default.
+`Optional` is already imported on line 6 of `main.py`.
+
+### Fix
+
+In `backend/main.py`, update `QueryResponse` (lines 63–67):
+
+```python
+class QueryResponse(BaseModel):
+    success: bool = Field(..., description="Indicates if the query was processed successfully.")
+    answer: Union[str, Dict[str, Any]] = Field(None, description="The answer to the query, which can be a string or a widget object.")
+    error: Optional[str] = None    # ← was: error: str = None
+    trace_id: Optional[str] = None # ← was: trace_id: str = None
+```
+
+**No other changes needed in this file.**
 
 ---
 
-## Files Created / Modified Checklist
+## Fix 2 – State Key Mismatch (`backend/graph/nodes/validation_node.py`)
 
-| File                                                | Action     | Phase |
-| --------------------------------------------------- | ---------- | ----- |
-| `requirements.txt`                                  | Modify     | 0     |
-| `frontend/package.json`                             | Modify     | 0     |
-| `backend/analytics/__init__.py`                     | **Create** | 1     |
-| `backend/analytics/statistics.py`                   | **Create** | 1     |
-| `backend/analytics/trends.py`                       | **Create** | 1     |
-| `backend/analytics/outliers.py`                     | **Create** | 1     |
-| `backend/analytics/chart_config.py`                 | **Create** | 1     |
-| `backend/tests/test_analytics.py`                   | **Create** | 1     |
-| `backend/analytics_mcp_server.py`                   | **Create** | 2     |
-| `backend/agents/analysis_agent.py`                  | **Create** | 3     |
-| `backend/graph/workflow.py`                         | Modify     | 4     |
-| `backend/main.py`                                   | Modify     | 5     |
-| `backend/observability/tracing.py`                  | Modify     | 5     |
-| `backend/widget_formatter.py`                       | Modify     | 6     |
-| `frontend/src/components/widgets/ChartWidget.js`    | **Create** | 6     |
-| `frontend/src/components/widgets/ChartWidget.css`   | **Create** | 6     |
-| `frontend/src/components/widgets/WidgetRegistry.js` | Modify     | 6     |
-| `frontend/src/services/api.js`                      | Modify     | 6     |
-| `backend/tests/test_analysis_agent.py`              | **Create** | 8     |
-| `docs/datachat_consolidated_documentation.md`       | Modify     | 8     |
+### Problem
+
+`supervisor_node` writes the agent result to `state["agent_result"]` (list, appended),
+but `validation_node` reads from `state["sql_result"]`, which is never populated
+by `supervisor_node` in the new multi-agent architecture. This means `sql_result`
+is always empty, `is_valid` is always `False`, and the validation always "fails"
+silently.
+
+```python
+# Line 42 in validation_node.py — BROKEN
+sql_result = state['sql_result'][-1] if state.get('sql_result') and len(state['sql_result']) > 0 else {}
+```
+
+### Fix
+
+In `backend/graph/nodes/validation_node.py`, replace line 42:
+
+```python
+# BEFORE
+sql_result = state['sql_result'][-1] if state.get('sql_result') and len(state['sql_result']) > 0 else {}
+
+# AFTER
+sql_result = state['agent_result'][-1] if state.get('agent_result') and len(state['agent_result']) > 0 else {}
+```
+
+**No other changes needed in this file.**
+
+---
+
+## Fix 3 – Restore Real SQL Agent (`backend/agents/sql_agent.py`)
+
+### Problem
+
+When the multi-agent `AgentRegistry` refactor was merged, **both** `SQLAgent`
+and `AnalysisAgent` had their real implementations replaced with mocks.
+The current `run()` always returns:
+
+```python
+{'success': True, 'output': f"SQL result for: {query}", 'data': [{"id": 1, "name": "Test"}], 'error': None}
+```
+
+The original `sql_agent.py` (pre-refactor, master branch) used:
+
+- [`mcp_server`](../backend/mcp_server.py) singleton (MySQL pool, already in prod)
+- `create_react_agent` from `langgraph.prebuilt` + `Tool` wrappers
+
+### What the multi-agent refactor added (keep these)
+
+| Addition                             | Where        | Why                                                        |
+| ------------------------------------ | ------------ | ---------------------------------------------------------- |
+| `@register_agent("sql")` decorator   | top of class | required by `AgentRegistry`                                |
+| `class SQLAgent(BaseAgent)`          | class def    | required by registry type contract                         |
+| `name` property → `"sql"`            | inside class | required by `BaseAgent` abstract                           |
+| `needs_validation` property → `True` | inside class | tells `supervisor_node` to route through `validation_node` |
+
+### What the refactor incorrectly discarded (restore these)
+
+- `__init__` logic: `self.llm`, `self.tools`, `self.agent_executor`
+- `_create_tools()` method: logged `Tool` wrappers for `get_schema` and `execute_sql`
+- `_create_agent()` method: `create_react_agent(model, tools, prompt=system_message)`
+- `run()` method body: the real ReAct invocation and raw-data extraction
+
+### Step 3a – No New Packages Required
+
+All required packages are already in `requirements.txt`:
+`langchain-openai`, `langchain-core`, `langgraph-prebuilt`, `mysql-connector-python`.
+
+**Do NOT add `langchain-community` or `sqlalchemy`.**
+
+### Step 3b – Verify Environment Variables
+
+The `mcp_server` pool reads these env vars from `.env` (verify they are set):
+
+| Variable          | Description                     |
+| ----------------- | ------------------------------- |
+| `MYSQL_HOST`      | MySQL host                      |
+| `MYSQL_USER`      | MySQL username                  |
+| `MYSQL_PASSWORD`  | MySQL password                  |
+| `MYSQL_DATABASE`  | MySQL database name             |
+| `MYSQL_POOL_SIZE` | Pool size (optional, default 5) |
+| `OPENAI_API_KEY`  | Already required by other nodes |
+
+### Step 3c – Rewrite `backend/agents/sql_agent.py`
+
+Replace the entire contents of `backend/agents/sql_agent.py` with the following.
+This restores the original master-branch logic and **wraps it** in the
+`BaseAgent`/`AgentRegistry` shell the multi-agent refactor requires.
+
+There is also **one bug fix** vs the original master code: the `except` branch
+in `run()` now includes an `'output'` key so the `supervisor_node` assertion
+`assert "output" in result` (line 61 of `supervisor_node.py`) does not fire.
+
+```python
+"""
+SQLAgent - Agent for converting natural language to SQL queries.
+
+This module provides an agent that converts natural language questions
+about a database into SQL queries and executes them via the existing
+ChatWithDataMCPServer (MySQL connection pool).
+
+Architecture:
+  Natural language query
+      → create_react_agent (GPT-4o-mini)
+          → Tool: get_schema  (inspect tables / columns)
+          → Tool: execute_sql (run the generated SELECT)
+      → structured result dict compatible with BaseAgent contract
+"""
+
+import json
+import time
+from typing import Dict, Any
+
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import Tool
+from langgraph.prebuilt import create_react_agent
+
+from observability.logging import (
+    get_logger, log_with_props, log_execution_time, RequestContext
+)
+from agents.base_agent import BaseAgent
+from agents.registry import register_agent
+from mcp_server import mcp_server  # existing thread-safe MySQL pool singleton
+
+logger = get_logger(__name__)
+
+
+@register_agent("sql")
+class SQLAgent(BaseAgent):
+    """
+    Agent that converts natural language to SQL and executes it.
+
+    Uses LangGraph's create_react_agent with two Tool wrappers around the
+    existing ChatWithDataMCPServer singleton.  The agent is stateless across
+    calls; all persistent state lives in MySQL.
+    """
+
+    # ── BaseAgent contract ─────────────────────────────────────────────────────
+
+    @property
+    def name(self) -> str:
+        return "sql"
+
+    @property
+    def needs_validation(self) -> bool:
+        return True
+
+    # ── Initialisation (called once by AgentRegistry.warm_up()) ───────────────
+
+    def __init__(self):
+        logger.debug("Initializing SQL Agent")
+
+        start_time = time.time()
+        try:
+            model_name = "gpt-4o-mini"
+            logger.debug(f"Creating LLM instance with model: {model_name}")
+            self.llm = ChatOpenAI(model=model_name, temperature=0)
+
+            self.tools = self._create_tools()
+            self.agent_executor = self._create_agent()
+
+            initialization_time = time.time() - start_time
+            log_with_props(logger, "info", "SQL Agent initialized successfully",
+                          model=model_name,
+                          initialization_time_ms=round(initialization_time * 1000, 2),
+                          tool_count=len(self.tools))
+
+        except Exception as e:
+            log_with_props(logger, "error", "Failed to initialize SQL Agent",
+                          error=str(e), exc_info=True)
+            raise
+
+    # ── Private helpers ────────────────────────────────────────────────────────
+
+    def _create_tools(self):
+        """Create MCP-based tools for the agent with per-call logging."""
+        logger.debug("Creating SQL Agent tools")
+
+        def get_schema_with_logging(table):
+            request_id = RequestContext.get_request_id()
+            log_with_props(logger, "info", "Executing get_schema tool",
+                          tool="get_schema", table=table, request_id=request_id)
+            try:
+                with log_execution_time(logger, "get_schema_execution"):
+                    result = mcp_server.get_schema(table)
+                log_with_props(logger, "info", "get_schema tool executed successfully",
+                              tool="get_schema", table=table,
+                              success=result.get('success', False),
+                              result_size=len(str(result)) if result else 0,
+                              request_id=request_id)
+                return json.dumps(result)
+            except Exception as e:
+                log_with_props(logger, "error", "get_schema tool execution failed",
+                              tool="get_schema", table=table,
+                              error=str(e), request_id=request_id, exc_info=True)
+                raise
+
+        def execute_sql_with_logging(query):
+            request_id = RequestContext.get_request_id()
+            safe_query = query[:100] + "..." if len(query) > 100 else query
+            log_with_props(logger, "info", "Executing SQL query",
+                          tool="execute_sql", query_preview=safe_query,
+                          query_length=len(query), request_id=request_id)
+            try:
+                with log_execution_time(logger, "execute_sql_execution"):
+                    result = mcp_server.execute_query(query)
+                success = result.get('success', False)
+                if success:
+                    row_count = len(result.get('data', [])) if 'data' in result else 0
+                    log_with_props(logger, "info", "SQL query executed successfully",
+                                  tool="execute_sql", success=success,
+                                  row_count=row_count,
+                                  query_type=query.strip().upper().split()[0] if query else "UNKNOWN",
+                                  request_id=request_id)
+                else:
+                    log_with_props(logger, "warning", "SQL query execution failed",
+                                  tool="execute_sql", success=success,
+                                  error=result.get('error', 'Unknown error'),
+                                  request_id=request_id)
+                return json.dumps(result)
+            except Exception as e:
+                log_with_props(logger, "error", "execute_sql tool execution failed with exception",
+                              tool="execute_sql", error=str(e),
+                              request_id=request_id, exc_info=True)
+                raise
+
+        return [
+            Tool(
+                name="get_schema",
+                func=get_schema_with_logging,
+                description="""Get database schema information.
+                Input: table name (string) or empty string for all tables.
+                Returns: JSON with table structure including columns and types."""
+            ),
+            Tool(
+                name="execute_sql",
+                func=execute_sql_with_logging,
+                description="""Execute a SQL query against the database.
+                Input: A valid SQL SELECT query (string).
+                Returns: JSON with success status and query results."""
+            ),
+        ]
+
+    def _create_agent(self):
+        """Create the SQL agent using LangGraph's create_react_agent."""
+        request_id = RequestContext.get_request_id()
+        logger.debug("Creating ReAct agent for SQL execution")
+
+        system_message = """You are a SQL expert assistant. Your job is to help users query a database using natural language.
+
+IMPORTANT RULES:
+1. ALWAYS call get_schema first to understand the database structure
+2. Generate valid SQL SELECT queries based on the schema
+3. Use execute_sql to run the query
+4. Return results in a clear, natural language format
+5. If you need to JOIN tables, check the schema first to understand relationships
+6. Use appropriate WHERE clauses, aggregations (COUNT, SUM, AVG), and GROUP BY when needed
+
+Available tables: customers, orders, order_items, products, categories
+
+Be precise and only query for what the user asks."""
+
+        try:
+            with log_execution_time(logger, "create_agent_execution"):
+                agent_executor = create_react_agent(
+                    model=self.llm,
+                    tools=self.tools,
+                    prompt=system_message,
+                )
+            log_with_props(logger, "info", "ReAct agent created successfully",
+                          agent_type="create_react_agent",
+                          tool_count=len(self.tools),
+                          request_id=request_id)
+            return agent_executor
+        except Exception as e:
+            log_with_props(logger, "error", "Failed to create ReAct agent",
+                          error=str(e), request_id=request_id, exc_info=True)
+            raise
+
+    # ── Public interface ───────────────────────────────────────────────────────
+
+    def run(self, query: str) -> Dict[str, Any]:
+        """
+        Execute natural language query end-to-end.
+
+        Args:
+            query: Natural language question about the database
+
+        Returns:
+            Dict satisfying BaseAgent contract:
+                - success: bool
+                - output:  str   (human-readable answer)
+                - data:    list  (raw DB rows, may be None)
+                - error:   str | None
+        """
+        request_id = RequestContext.get_request_id()
+
+        log_with_props(logger, "info", "Executing natural language query with SQL Agent",
+                      query_length=len(query),
+                      query_preview=query[:100] + "..." if len(query) > 100 else query,
+                      request_id=request_id)
+
+        start_time = time.time()
+        try:
+            with log_execution_time(logger, "sql_agent_execution"):
+                result = self.agent_executor.invoke({"messages": [("user", query)]})
+
+            log_with_props(logger, "info", "Agent execution complete",
+                          execution_time_ms=round((time.time() - start_time) * 1000, 2),
+                          request_id=request_id)
+
+            messages = result.get("messages", [])
+
+            # Last AI message contains the final natural-language answer
+            final_answer = None
+            for msg in reversed(messages):
+                if hasattr(msg, 'content') and msg.type == 'ai':
+                    final_answer = msg.content
+                    break
+
+            # Last tool message from execute_sql contains the raw DB rows
+            raw_db_data = None
+            for msg in reversed(messages):
+                if getattr(msg, 'type', '') == 'tool':
+                    try:
+                        tool_content = getattr(msg, 'content', '')
+                        parsed_tool = (
+                            json.loads(tool_content)
+                            if isinstance(tool_content, str)
+                            else tool_content
+                        )
+                        if isinstance(parsed_tool, dict) and 'data' in parsed_tool:
+                            raw_db_data = parsed_tool['data']
+                            log_with_props(logger, "info",
+                                          "Extracted raw DB data from tool result",
+                                          request_id=request_id,
+                                          row_count=len(raw_db_data)
+                                          if isinstance(raw_db_data, list) else 0)
+                            break
+                    except Exception as e:
+                        log_with_props(logger, "debug",
+                                      "Failed to extract data from tool result",
+                                      request_id=request_id, error=str(e))
+
+            log_with_props(logger, "info", "SQL Agent produced final answer",
+                          has_answer=bool(final_answer),
+                          answer_length=len(final_answer) if final_answer else 0,
+                          message_count=len(messages),
+                          request_id=request_id)
+
+            return {
+                'success': True,
+                'output': final_answer or "No answer generated",
+                'data': raw_db_data,
+                'error': None,
+            }
+
+        except Exception as e:
+            execution_time = time.time() - start_time
+            log_with_props(logger, "error", "SQL Agent execution failed",
+                          error=str(e),
+                          execution_time_ms=round(execution_time * 1000, 2),
+                          query_preview=query[:100] + "..." if len(query) > 100 else query,
+                          request_id=request_id, exc_info=True)
+
+            # NOTE: 'output' key is required by supervisor_node assertion (line 61).
+            # The original master code omitted it in the error branch — this is the fix.
+            return {
+                'success': False,
+                'output': f"Query failed: {e}",
+                'data': None,
+                'error': str(e),
+            }
+```
+
+### Step 3d – Verify the BaseAgent Contract Is Satisfied
+
+`supervisor_node` makes two assertions after `agent.run()` returns
+([`supervisor_node.py` lines 56–61](../backend/graph/nodes/supervisor_node.py:56)):
+
+```python
+assert result,                      # non-empty dict
+assert "success" in result,         # ✓ both branches have it
+assert "output"  in result,         # ✓ both branches now have it (bug fixed above)
+```
+
+Both the success and failure return paths include all three keys.
+
+---
+
+## Fix 4 – Update `backend/tests/test_registry.py` to Mock SQLAgent Heavy Dependencies
+
+### Problem
+
+[`test_registry.py`](../backend/tests/test_registry.py) has two tests that
+directly instantiate `SQLAgent()` or call `AgentRegistry.warm_up()`. After Fix 3
+restores the real `__init__`, those tests will fail in any environment where
+`OPENAI_API_KEY` is not set, because `ChatOpenAI()` raises `ValueError` without
+a valid key — even though no API call is actually made during construction.
+
+| Test                           | Lines | Why it breaks after Fix 3                                           |
+| ------------------------------ | ----- | ------------------------------------------------------------------- |
+| `test_get_agent_class`         | 33–51 | Calls `sql_agent_cls()` twice — triggers real `SQLAgent.__init__()` |
+| `test_warmup_and_get_instance` | 78–91 | Calls `AgentRegistry.warm_up()` which calls `SQLAgent.__init__()`   |
+
+### Tests that are NOT affected (do not touch)
+
+| Test file                                                           | Status          | Reason                                                                        |
+| ------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------- |
+| [`test_workflow_v2.py`](../backend/tests/test_workflow_v2.py)       | ✅ Safe         | Mocks `AgentRegistry.get` — never instantiates real `SQLAgent`                |
+| [`test_answer_node.py`](../backend/tests/test_answer_node.py)       | ✅ Safe         | Directly mocks state with `agent_result`                                      |
+| [`test_base_agent.py`](../backend/tests/test_base_agent.py)         | ✅ Safe         | Uses inline concrete classes only                                             |
+| [`test_forecast_agent.py`](../backend/tests/test_forecast_agent.py) | ✅ Safe         | Only instantiates `ForecastAgent` (no heavy deps)                             |
+| [`test_workflow.py`](../backend/tests/test_workflow.py)             | ⛔ Pre-existing | Already broken before our changes (imports deleted `sql_node`) — do not touch |
+
+### Fix
+
+Add `from unittest.mock import patch, MagicMock` to the imports at the top of
+[`backend/tests/test_registry.py`](../backend/tests/test_registry.py) and apply
+`@patch` decorators to the two affected test methods.
+
+#### Updated `test_get_agent_class`
+
+```python
+@patch('agents.sql_agent.create_react_agent', return_value=MagicMock())
+@patch('agents.sql_agent.ChatOpenAI', return_value=MagicMock())
+def test_get_agent_class(self, mock_llm, mock_react):
+    """Test that we can get agent classes from the registry."""
+    # Get the SQL agent class
+    sql_agent_cls = AgentRegistry.get("sql")
+    # Verify it's a BaseAgent subclass
+    assert issubclass(sql_agent_cls, BaseAgent), "SQL agent is not a BaseAgent subclass"
+    # Verify it has the expected name
+    assert sql_agent_cls().name == "sql", "SQL agent name mismatch"
+    # Verify it needs validation
+    assert sql_agent_cls().needs_validation is True, "SQL agent should need validation"
+
+    # Get the analytics agent class
+    analytics_agent_cls = AgentRegistry.get("analytics")
+    assert issubclass(analytics_agent_cls, BaseAgent), "Analytics agent is not a BaseAgent subclass"
+    assert analytics_agent_cls().name == "analytics", "Analytics agent name mismatch"
+    assert analytics_agent_cls().needs_validation is False, "Analytics agent should not need validation"
+```
+
+#### Updated `test_warmup_and_get_instance`
+
+```python
+@patch('agents.sql_agent.create_react_agent', return_value=MagicMock())
+@patch('agents.sql_agent.ChatOpenAI', return_value=MagicMock())
+def test_warmup_and_get_instance(self, mock_llm, mock_react):
+    """Test warm_up and get_instance."""
+    # First, warm up the registry
+    AgentRegistry.warm_up()
+
+    # Now we should be able to get instances
+    sql_agent = AgentRegistry.get_instance("sql")
+    assert sql_agent.name == "sql", "SQL agent name mismatch"
+
+    analytics_agent = AgentRegistry.get_instance("analytics")
+    assert analytics_agent.name == "analytics", "Analytics agent name mismatch"
+
+    # The instances should be cached
+    assert AgentRegistry.get_instance("sql") is sql_agent, "SQL agent instance not cached"
+    assert AgentRegistry.get_instance("analytics") is analytics_agent, "Analytics agent instance not cached"
+```
+
+> **Note on `@patch` argument order:** decorators are applied bottom-up, so the
+> first argument after `self` receives the patch for the bottom-most decorator
+> (`ChatOpenAI` → `mock_llm`), and the second receives `create_react_agent` → `mock_react`.
+
+---
+
+## Validation Checklist (for Code mode)
+
+After applying all **four** fixes, verify with these checks:
+
+- [ ] **Unit test Fix 1**: `from main import QueryResponse; QueryResponse(success=True, answer="ok")` — must not raise `PydanticUserError`
+- [ ] **Unit test Fix 2**: Manually invoke `validation_node` with a state containing `agent_result=[{"success": True, "output": "test"}]` and `sql_result=[]` — `is_valid` must be `True`
+- [ ] **Unit test Fix 4**: `cd backend && python -m pytest tests/test_registry.py -v` — all registry tests must pass without a real OpenAI key
+- [ ] **Integration test Fix 3**: Start the API, POST `{"query": "List the top 10 customers by total order value"}` to `/query` — response must contain real customer rows from the MySQL database (not `[{"id": 1, "name": "Test"}]`)
+- [ ] **Run full test suite**: `cd backend && python -m pytest tests/ -v --ignore=tests/test_workflow.py` — all tests must pass (excluding the pre-existing broken `test_workflow.py`)
+
+---
+
+## Files Changed Summary
+
+| File                                     | Change Type            | Lines Affected                                                         |
+| ---------------------------------------- | ---------------------- | ---------------------------------------------------------------------- |
+| `backend/main.py`                        | Edit                   | Lines 66–67: `str = None` → `Optional[str] = None`                     |
+| `backend/graph/nodes/validation_node.py` | Edit                   | Line 42: `sql_result` → `agent_result`                                 |
+| `backend/agents/sql_agent.py`            | Full restore + bug fix | Entire file — real `__init__`, `_create_tools`, `_create_agent`, `run` |
+| `backend/tests/test_registry.py`         | Edit                   | Add `@patch` to 2 tests; add `MagicMock` import                        |
+| `requirements.txt`                       | **No change**          | All needed packages already present                                    |
+| `.env`                                   | Verify only            | Ensure `MYSQL_*` vars exist (already required by system)               |
+
+---
+
+## Dependency Notes
+
+- **No new pip installs required.** `langgraph-prebuilt`, `langchain-core`, `langchain-openai`, and `mysql-connector-python` are all already present in `requirements.txt`.
+- The MySQL server must be running and seeded with `scripts/init_code.sql` + `scripts/data_loader.sql` before starting the server.
+- The `mcp_server` singleton initialises its connection pool at **import time** ([`mcp_server.py` line 317](../backend/mcp_server.py:317)), so MySQL must be reachable when `uvicorn` starts.
+- `OPENAI_API_KEY` must be set in `.env` (already required by `query_router_node` and `answer_node`).
+- The MySQL pool uses `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE` (and optionally `MYSQL_POOL_SIZE`) — verify all are present in `.env`.

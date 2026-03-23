@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import time
 from typing import Union, Dict, Any, Optional
+from contextlib import asynccontextmanager
 from guardrails_validators import validate_query
 from observability.tracing import trace_agent_run, trace_analysis_run, langfuse
 from observability.logging import get_logger, RequestContext, log_with_props, log_execution_time
@@ -12,47 +13,13 @@ from middleware.logging_middleware import LoggingMiddleware
 # Setup Logging with our centralized configuration
 logger = get_logger(__name__)
 
-app = FastAPI(title="DataChat Backend API", json_encoder=CustomJsonEncoder)
-
-# Add middleware (order matters - logging middleware should be first to catch all requests)
-app.add_middleware(LoggingMiddleware)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-    allow_credentials=True,
-)
-
-class QueryRequest(BaseModel):
-    query: str
-
-class QueryResponse(BaseModel):
-    success: bool = Field(..., description="Indicates if the query was processed successfully.")
-    answer: Union[str, Dict[str, Any]] = Field(None, description="The answer to the query, which can be a string or a widget object.")
-    error: str = None
-    trace_id: str = None
-
-class AnalyzeRequest(BaseModel):
-    query: str
-    context: Optional[Dict[str, Any]] = None
-
-class AnalyzeResponse(BaseModel):
-    success: bool
-    answer: Union[str, Dict[str, Any]] = None
-    chart_config: Optional[Dict[str, Any]] = None
-    analysis_metadata: Optional[Dict[str, Any]] = None
-    error: Optional[str] = None
-    trace_id: Optional[str] = None
-
-# Phase 6: Add startup event for AgentRegistry.warm_up() and langfuse.auth_check()
-@app.on_event("startup")
-async def startup_event():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     """
-    Startup event handler for the FastAPI application.
+    Lifespan context manager for the FastAPI application.
     
-    This function is called when the application starts up.
-    It performs the following tasks:
+    This function is called when the application starts up and shuts down.
+    It performs the following tasks on startup:
     1. Validates Langfuse authentication (Risk 2 mitigation)
     2. Warms up the AgentRegistry (Phase 6)
     """
@@ -72,6 +39,46 @@ async def startup_event():
         logger.info(f"AgentRegistry warmed up: {AgentRegistry.list_keys()}")
     except Exception as e:
         logger.error(f"Failed to warm up AgentRegistry: {e}", exc_info=True)
+    
+    yield  # This is where the application runs
+    
+    # Shutdown logic (if any) would go here
+    logger.info("Shutting down DataChat API")
+
+app = FastAPI(title="DataChat Backend API", json_encoder=CustomJsonEncoder, lifespan=lifespan)
+
+# Add middleware (order matters - logging middleware should be first to catch all requests)
+app.add_middleware(LoggingMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    allow_credentials=True,
+)
+
+class QueryRequest(BaseModel):
+    query: str
+
+class QueryResponse(BaseModel):
+    success: bool = Field(..., description="Indicates if the query was processed successfully.")
+    answer: Union[str, Dict[str, Any]] = Field(None, description="The answer to the query, which can be a string or a widget object.")
+    error: Optional[str] = None
+    trace_id: Optional[str] = None
+
+class AnalyzeRequest(BaseModel):
+    query: str
+    context: Optional[Dict[str, Any]] = None
+
+class AnalyzeResponse(BaseModel):
+    success: bool
+    answer: Union[str, Dict[str, Any]] = None
+    chart_config: Optional[Dict[str, Any]] = None
+    analysis_metadata: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    trace_id: Optional[str] = None
+
+# The startup event has been replaced with the lifespan context manager above
 
 @app.get("/")
 def read_root():
@@ -158,7 +165,7 @@ def handle_analysis(request: AnalyzeRequest):
     
     # Add context to the request context for logging
     for key, value in context.items():
-        RequestContext.set(key, value)
+        RequestContext.add_context(key, value)
     
     # Log the incoming request
     log_with_props(logger, "info", "Received analysis request",
@@ -227,7 +234,7 @@ def handle_analysis(request: AnalyzeRequest):
         # Return error response
         return {
             "success": False,
-            "answer": None,
+            "answer": f"Error: {str(e)}",  # Provide a string for the answer field
             "chart_config": None,
             "analysis_metadata": None,
             "error": f"Error processing analysis query: {str(e)}",

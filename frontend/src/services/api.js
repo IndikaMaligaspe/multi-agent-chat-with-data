@@ -89,7 +89,15 @@ export const processResponseData = (data, options = {}) => {
       if (!answer.metadata.widgetType) {
         let inferredWidgetType = null;
 
-        if (Array.isArray(answer.data)) {
+        // First: check for an explicit 'type' field on the answer object itself
+        // (e.g., answer_node sets type="chart" for analytics results)
+        if (answer.type) {
+          inferredWidgetType = answer.type;
+          console.log(
+            "[DEBUG] Using explicit answer.type for widget type:",
+            inferredWidgetType,
+          );
+        } else if (Array.isArray(answer.data)) {
           if (answer.data.length > 0 && typeof answer.data[0] === "object") {
             inferredWidgetType = "table";
           } else {

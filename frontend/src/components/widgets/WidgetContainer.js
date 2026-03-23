@@ -201,6 +201,21 @@ class WidgetContainer extends React.Component {
         }
         break;
 
+      case "chart":
+        // processedData = widgetData.data = the Plotly object { data: [...traces], layout: {...} }
+        // ChartWidget also needs title and fallback_table which live on widgetData (not widgetData.data)
+        // Merge them in so ChartWidget can access them via the single `data` prop
+        processedData = {
+          ...processedData,
+          title:
+            widgetData.title ||
+            (processedData.layout && processedData.layout.title) ||
+            "",
+          fallback_table: widgetData.fallback_table || [],
+        };
+        console.log("Processed chart widget data:", processedData);
+        break;
+
       // Add other widget type processing as needed
     }
 

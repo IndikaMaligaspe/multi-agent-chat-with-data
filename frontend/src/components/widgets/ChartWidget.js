@@ -27,15 +27,27 @@ const ChartWidget = ({
   const [chartHeight, setChartHeight] = useState(400);
   const [error, setError] = useState(null);
 
+  // Normalize: support both flat format (data=traces[], layout={...})
+  // and nested format (data={ data: traces[], layout: {...}, title: "...", fallback_table: [...] })
+  // WidgetContainer passes the full Plotly object as `data`, so we need to unwrap it.
+  const plotlyTraces = Array.isArray(data) ? data : data?.data || [];
+  const plotlyLayout =
+    layout || (Array.isArray(data) ? {} : data?.layout || {});
+  const chartTitle = title || (Array.isArray(data) ? "" : data?.title || "");
+  const chartFallbackTable =
+    fallback_table || (Array.isArray(data) ? [] : data?.fallback_table || []);
+
   // Check if we have valid Plotly data
-  const hasValidData = data && Array.isArray(data) && data.length > 0;
-  const hasValidLayout = layout && typeof layout === "object";
+  const hasValidData =
+    plotlyTraces && Array.isArray(plotlyTraces) && plotlyTraces.length > 0;
+  const hasValidLayout = plotlyLayout && typeof plotlyLayout === "object";
 
   // Set chart dimensions based on chart type and data size
   useEffect(() => {
     if (hasValidData && hasValidLayout) {
       // Adjust height based on data size
-      const dataLength = data[0]?.x?.length || data[0]?.y?.length || 0;
+      const dataLength =
+        plotlyTraces[0]?.x?.length || plotlyTraces[0]?.y?.length || 0;
       const newHeight = Math.max(400, Math.min(600, 300 + dataLength * 20));
       setChartHeight(newHeight);
 
@@ -48,22 +60,22 @@ const ChartWidget = ({
   if (!hasValidData || !hasValidLayout) {
     // Check if we have fallback table data
     if (
-      fallback_table &&
-      Array.isArray(fallback_table) &&
-      fallback_table.length > 0
+      chartFallbackTable &&
+      Array.isArray(chartFallbackTable) &&
+      chartFallbackTable.length > 0
     ) {
       return (
         <div className="chart-widget chart-fallback">
           <div className="chart-widget-header">
-            <h3>{title || "Chart Data"}</h3>
+            <h3>{chartTitle || "Chart Data"}</h3>
             <div className="chart-error-message">
               Chart visualization unavailable. Showing data in table format.
             </div>
           </div>
           <TableWidget
             data={{
-              rows: fallback_table,
-              columns: Object.keys(fallback_table[0]),
+              rows: chartFallbackTable,
+              columns: Object.keys(chartFallbackTable[0]),
             }}
           />
         </div>
@@ -74,7 +86,7 @@ const ChartWidget = ({
     return (
       <div className="chart-widget chart-error">
         <div className="chart-widget-header">
-          <h3>{title || "Chart"}</h3>
+          <h3>{chartTitle || "Chart"}</h3>
         </div>
         <div className="chart-error-content">
           Unable to render chart: Invalid or missing chart data
@@ -87,7 +99,7 @@ const ChartWidget = ({
   const defaultLayout = {
     autosize: true,
     margin: { l: 50, r: 30, t: 50, b: 50 },
-    title: title || "",
+    title: chartTitle || "",
     paper_bgcolor: "rgba(0,0,0,0)",
     plot_bgcolor: "rgba(0,0,0,0)",
     font: {
@@ -98,7 +110,7 @@ const ChartWidget = ({
     },
   };
 
-  const mergedLayout = { ...defaultLayout, ...layout };
+  const mergedLayout = { ...defaultLayout, ...plotlyLayout };
 
   // Default config for Plotly
   const config = {
@@ -110,10 +122,12 @@ const ChartWidget = ({
 
   return (
     <div className="chart-widget">
-      <div className="chart-widget-header">{title && <h3>{title}</h3>}</div>
+      <div className="chart-widget-header">
+        {chartTitle && <h3>{chartTitle}</h3>}
+      </div>
       <div className="chart-container">
         <Plot
-          data={data}
+          data={plotlyTraces}
           layout={mergedLayout}
           config={config}
           useResizeHandler={true}

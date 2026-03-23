@@ -39,7 +39,7 @@ def validation_node(state: AgentState) -> AgentState:
         start_time = time.time()
         
         # Here you would call your validation agent to validate the SQL results
-        sql_result = state['sql_result'][-1] if state.get('sql_result') and len(state['sql_result']) > 0 else {}
+        sql_result = state['agent_result'][-1] if state.get('agent_result') and len(state['agent_result']) > 0 else {}
         
         # Simple validation
         is_valid = sql_result.get('success', False)

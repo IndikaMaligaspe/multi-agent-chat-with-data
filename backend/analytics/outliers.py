@@ -31,11 +31,14 @@ def detect_outliers_iqr(
     """
     import numpy as np
     
-    # Extract values and corresponding IDs
+    # Extract values and corresponding IDs, casting to float to handle string-typed DB results
     value_id_pairs = []
     for row in data:
         if column in row and row[column] is not None and id_col in row:
-            value_id_pairs.append((row[id_col], row[column]))
+            try:
+                value_id_pairs.append((row[id_col], float(row[column])))
+            except (ValueError, TypeError):
+                continue  # skip rows where value can't be cast to float
     
     if not value_id_pairs:
         return {
@@ -123,11 +126,14 @@ def detect_outliers_zscore(
     import numpy as np
     import statistics as stats
     
-    # Extract values and corresponding IDs
+    # Extract values and corresponding IDs, casting to float to handle string-typed DB results
     value_id_pairs = []
     for row in data:
         if column in row and row[column] is not None and id_col in row:
-            value_id_pairs.append((row[id_col], row[column]))
+            try:
+                value_id_pairs.append((row[id_col], float(row[column])))
+            except (ValueError, TypeError):
+                continue  # skip rows where value can't be cast to float
     
     if not value_id_pairs or len(value_id_pairs) < 2:  # Need at least 2 values to calculate std
         return {

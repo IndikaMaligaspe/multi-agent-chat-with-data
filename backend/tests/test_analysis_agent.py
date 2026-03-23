@@ -456,11 +456,13 @@ class TestAnalysisAgent:
         with patch('main.trace_analysis_run') as mock_trace:
             # Configure the mock to return a result with chart_config and analysis_data
             mock_trace.return_value = {
-                'final_answer': 'The monthly order amount shows an upward trend with a slope of $75.00 per month.',
-                'analysis_result': [{
-                    'chart_config': SAMPLE_CHART_RESULT['result'],
-                    'analysis_data': SAMPLE_TREND_RESULT['result']
-                }]
+                'final_answer': {
+                    'type': 'chart',
+                    'data': SAMPLE_CHART_RESULT['result'],
+                    'metadata': SAMPLE_TREND_RESULT['result'],
+                    'text': 'The monthly order amount shows an upward trend with a slope of $75.00 per month.'
+                },
+                'success': True
             }
             
             # Make a request to the endpoint
@@ -475,7 +477,8 @@ class TestAnalysisAgent:
             # Check the response structure
             data = response.json()
             assert data['success'] is True
-            assert data['answer'] == 'The monthly order amount shows an upward trend with a slope of $75.00 per month.'
+            assert isinstance(data['answer'], dict)
+            assert data['answer'].get('text') == 'The monthly order amount shows an upward trend with a slope of $75.00 per month.'
             assert 'chart_config' in data
             assert 'analysis_metadata' in data
             assert 'trace_id' in data
@@ -498,11 +501,13 @@ class TestAnalysisAgent:
         with patch('main.trace_analysis_run') as mock_trace:
             # Configure the mock to return a result
             mock_trace.return_value = {
-                'final_answer': 'The analysis result with context',
-                'analysis_result': [{
-                    'chart_config': SAMPLE_CHART_RESULT['result'],
-                    'analysis_data': SAMPLE_TREND_RESULT['result']
-                }]
+                'final_answer': {
+                    'type': 'chart',
+                    'data': SAMPLE_CHART_RESULT['result'],
+                    'metadata': SAMPLE_TREND_RESULT['result'],
+                    'text': 'The analysis result with context'
+                },
+                'success': True
             }
             
             # Make a request to the endpoint with context
@@ -520,7 +525,8 @@ class TestAnalysisAgent:
             # Check the response structure
             data = response.json()
             assert data['success'] is True
-            assert data['answer'] == 'The analysis result with context'
+            assert isinstance(data['answer'], dict)
+            assert data['answer'].get('text') == 'The analysis result with context'
             
             # Verify trace_analysis_run was called with the correct query
             mock_trace.assert_called_once_with("What is the trend in monthly order amounts?")
@@ -543,5 +549,5 @@ class TestAnalysisAgent:
             # Check the response
             data = response.json()
             assert data['success'] is False
-            assert data['error'] == "Test error"
+            assert "Test error" in data['error']
             assert 'trace_id' in data
