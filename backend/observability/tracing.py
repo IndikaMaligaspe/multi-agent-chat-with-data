@@ -38,11 +38,13 @@ def trace_agent_run(query: str):
                   user_id=user_id)
     
     # Import here to avoid circular imports
-    from graph.workflow import create_workflow
+    # Phase 5: Use workflow_v2.get_workflow() instead of workflow.create_workflow()
+    from graph.workflow_v2 import get_workflow
     
     start_time = time.time()
     try:
-        graph = create_workflow()
+        # Get the pre-compiled workflow graph
+        graph = get_workflow()
         
         # Build tags with request context for correlation
         trace_tags = {
@@ -68,34 +70,30 @@ def trace_agent_run(query: str):
                 if key not in ["request_id", "user_id", "session_id"]:
                     current_span.set_attribute(key, str(value))
             
-            # 3. Invoke LangGraph with the handler
-            logger.debug("Invoking LangGraph workflow")
-            result = graph.invoke({
-                'query': query,
-                'sql_result': [],
-                'validation_result': [],
-                'final_answer': '',
-                'errors': [],
-                'feedback_score': 0,
-                'feedback_message': "",
-                'feedback_attempt': 0,
-                'feedback_exceeded': False
-            })
+            # 3. Create initial state for the graph
+            initial_state = {
+                "query": query,
+                # Intent will be determined by query_router_node
+            }
             
-        # Calculate execution time
-        execution_time = time.time() - start_time
-        
-        # Log successful completion
-        log_with_props(logger, "info", "Traced agent execution completed successfully",
-                      execution_time_ms=round(execution_time * 1000, 2),
-                      result_type=type(result).__name__,
-                      has_answer=bool(result.get('final_answer')),
-                      request_id=request_id)
-        
-        # The decorator automatically captures the return value
-        # as the trace output. No need for manual update_observation.
-        return result
-        
+            # Risk 2 Mitigation: Create CallbackHandler at invoke time, not compile time
+            langfuse_handler = CallbackHandler()
+            
+            # 4. Invoke the graph with the initial state
+            result = graph.invoke(
+                initial_state,
+                config={"callbacks": [langfuse_handler]},  # per-request, not baked in
+            )
+            
+            # Log execution time
+            execution_time = time.time() - start_time
+            log_with_props(logger, "info", "Traced agent execution completed",
+                          execution_time_ms=round(execution_time * 1000, 2),
+                          request_id=request_id)
+            
+            # Return the result
+            return result
+            
     except Exception as e:
         # Calculate execution time even for errors
         execution_time = time.time() - start_time
@@ -128,11 +126,13 @@ def trace_analysis_run(query: str):
                   user_id=user_id)
     
     # Import here to avoid circular imports
-    from graph.workflow import create_workflow
+    # Phase 5: Use workflow_v2.get_workflow() instead of workflow.create_workflow()
+    from graph.workflow_v2 import get_workflow
     
     start_time = time.time()
     try:
-        graph = create_workflow()
+        # Get the pre-compiled workflow graph
+        graph = get_workflow()
         
         # Build tags with request context for correlation
         trace_tags = {
@@ -158,36 +158,30 @@ def trace_analysis_run(query: str):
                 if key not in ["request_id", "user_id", "session_id"]:
                     current_span.set_attribute(key, str(value))
             
-            # 3. Invoke LangGraph with the handler
-            logger.debug("Invoking LangGraph workflow for analysis")
-            result = graph.invoke({
-                'query': query,
-                'intent': 'analytics',  # Pre-set intent to analytics
-                'sql_result': [],
-                'analysis_result': [],
-                'validation_result': [],
-                'final_answer': '',
-                'errors': [],
-                'feedback_score': 0,
-                'feedback_message': "",
-                'feedback_attempt': 0,
-                'feedback_exceeded': False
-            })
+            # 3. Create initial state for the graph with intent pre-set to 'analytics'
+            initial_state = {
+                "query": query,
+                "intent": "analytics"  # Pre-set intent to bypass query_router
+            }
             
-        # Calculate execution time
-        execution_time = time.time() - start_time
-        
-        # Log successful completion
-        log_with_props(logger, "info", "Traced analysis execution completed successfully",
-                      execution_time_ms=round(execution_time * 1000, 2),
-                      result_type=type(result).__name__,
-                      has_answer=bool(result.get('final_answer')),
-                      request_id=request_id)
-        
-        # The decorator automatically captures the return value
-        # as the trace output. No need for manual update_observation.
-        return result
-        
+            # Risk 2 Mitigation: Create CallbackHandler at invoke time, not compile time
+            langfuse_handler = CallbackHandler()
+            
+            # 4. Invoke the graph with the initial state
+            result = graph.invoke(
+                initial_state,
+                config={"callbacks": [langfuse_handler]},  # per-request, not baked in
+            )
+            
+            # Log execution time
+            execution_time = time.time() - start_time
+            log_with_props(logger, "info", "Traced analysis execution completed",
+                          execution_time_ms=round(execution_time * 1000, 2),
+                          request_id=request_id)
+            
+            # Return the result
+            return result
+            
     except Exception as e:
         # Calculate execution time even for errors
         execution_time = time.time() - start_time

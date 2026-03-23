@@ -1,4 +1,6 @@
 """
+DEPRECATED: Use workflow_v2.py instead. This file is kept for Phase 7 removal.
+
 LangGraph workflow for the DataChat application.
 
 This module defines the workflow graph for processing user queries.
@@ -35,6 +37,8 @@ logger = get_logger(__name__)
 # Build the graph
 def create_workflow():
     """
+    DEPRECATED: Use workflow_v2.get_workflow() instead.
+    
     Build and return the workflow graph
     
     This function creates the LangGraph workflow with the following components:
@@ -51,6 +55,9 @@ def create_workflow():
         Compiled LangGraph workflow
     """
     request_id = RequestContext.get_request_id()
+    
+    logger.warning("Using deprecated create_workflow() - switch to workflow_v2.get_workflow()",
+                 extra={"props": {"request_id": request_id}})
     
     logger.info("Creating LangGraph workflow",
                extra={"props": {"request_id": request_id}})

@@ -15,6 +15,7 @@ class AgentState(TypedDict):
     This state object is passed between nodes in the workflow graph
     and accumulates results from each processing step.
     """
+    # ── Existing fields (KEEP — backward compat during transition) ──────────
     query: str                                                # User's original query
     intent: str                                               # "sql" | "analytics"
     sql_result: Annotated[List[Dict[str, Any]], operator.add] # Results from SQL agent
@@ -28,3 +29,8 @@ class AgentState(TypedDict):
     feedback_message: str        # Evaluator's critique / reasoning
     feedback_attempt: int        # Number of improvement attempts so far
     feedback_exceeded: bool      # True when max attempts reached without passing
+    
+    # ── New fields (added in Phase 4) ───────────────────────────────────────
+    agent_result: Annotated[List[Dict[str, Any]], operator.add]  # unified result
+    agent_name: str          # which agent ran ("sql", "analytics", …)
+    needs_validation: bool   # supervisor sets; conditional edge reads

@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 import time
 from typing import Union, Dict, Any, Optional
 from guardrails_validators import validate_query
-from observability.tracing import trace_agent_run, trace_analysis_run
+from observability.tracing import trace_agent_run, trace_analysis_run, langfuse
 from observability.logging import get_logger, RequestContext, log_with_props, log_execution_time
 from middleware.logging_middleware import LoggingMiddleware
 
@@ -45,6 +45,34 @@ class AnalyzeResponse(BaseModel):
     error: Optional[str] = None
     trace_id: Optional[str] = None
 
+# Phase 6: Add startup event for AgentRegistry.warm_up() and langfuse.auth_check()
+@app.on_event("startup")
+async def startup_event():
+    """
+    Startup event handler for the FastAPI application.
+    
+    This function is called when the application starts up.
+    It performs the following tasks:
+    1. Validates Langfuse authentication (Risk 2 mitigation)
+    2. Warms up the AgentRegistry (Phase 6)
+    """
+    logger.info("Starting DataChat API")
+    
+    # Risk 2 mitigation: validate Langfuse auth at startup
+    try:
+        langfuse.auth_check()
+        logger.info("Langfuse auth check passed")
+    except Exception as e:
+        logger.warning(f"Langfuse auth check failed: {e} — traces may not appear")
+    
+    # Phase 6: warm up all registered agents
+    try:
+        from agents.registry import AgentRegistry
+        AgentRegistry.warm_up()
+        logger.info(f"AgentRegistry warmed up: {AgentRegistry.list_keys()}")
+    except Exception as e:
+        logger.error(f"Failed to warm up AgentRegistry: {e}", exc_info=True)
+
 @app.get("/")
 def read_root():
     logger.debug("Root endpoint accessed")
@@ -58,133 +86,150 @@ def health_check():
 @app.post("/query", response_model=QueryResponse)
 def handle_query(request: QueryRequest):
     """ Main endpoint to handle natural language queries """
+    query = request.query
     request_id = RequestContext.get_request_id()
     
-    try:
-        # 1. Validate the query using Guardrails
-        log_with_props(logger, "info", "Validating query",
-                      query=request.query,
-                      request_id=request_id)
-        
-        validation_result = validate_query(request.query)
-        
-        if not validation_result['valid']:
-            log_with_props(logger, "warning", "Query validation failed",
-                          error=validation_result['error'],
-                          query=request.query)
-            raise HTTPException(status_code=400, detail=validation_result['error'])
-
-        validated_query = validation_result['validated_query']
-        
-        # 2. Process the query with tracing
-        log_with_props(logger, "info", "Executing validated query",
-                      validated_query=validated_query)
-        
-        # Execute with timing measurement
-        with log_execution_time(logger, "query_processing"):
-            answer = trace_agent_run(validated_query)
-        
-        # 3. Build and return the response
-        final_answer = answer.get('final_answer', 'No answer generated')
-        log_with_props(logger, "info", "Query successfully processed",
-                      answer_length=len(final_answer) if final_answer else 0)
-        
-        return QueryResponse(
-            success=True,
-            answer=final_answer,
-            trace_id=request_id  # Include request_id as trace_id for correlation
-        )
-    except HTTPException as http_exc:
-        log_with_props(logger, "error", "HTTP error processing query",
-                      status_code=http_exc.status_code,
-                      detail=http_exc.detail,
-                      query=request.query)
-        raise http_exc
-    except Exception as e:
-        log_with_props(logger, "error", "Unexpected error processing query",
-                      error=str(e),
-                      query=request.query,
-                      exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal Server Error")
-    
-@app.get("/schema")
-def get_schema():
-    """Get database schema"""
-    logger.debug("Database schema requested")
-    try:
-        from mcp_server import mcp_server
-        schema = mcp_server.get_schema()
-        log_with_props(logger, "info", "Schema retrieved successfully",
-                      schema_size=len(str(schema)) if schema else 0)
-        return schema
-    except Exception as e:
-        log_with_props(logger, "error", "Error retrieving database schema",
-                      error=str(e),
-                      exc_info=True)
-        raise HTTPException(status_code=500, detail="Error retrieving database schema")
-
-@app.post("/analyze", response_model=AnalyzeResponse)
-def handle_analyze(request: AnalyzeRequest):
-    """
-    Dedicated endpoint for analytical queries.
-    Routes directly into the LangGraph workflow with intent pre-set to 'analytics'.
-    """
-    request_id = RequestContext.get_request_id()
-    
-    log_with_props(logger, "info", "Processing analysis request",
-                  query=request.query,
+    # Log the incoming request
+    log_with_props(logger, "info", "Received query request",
+                  query_length=len(query),
+                  query_preview=query[:100] + "..." if len(query) > 100 else query,
                   request_id=request_id)
     
+    # Validate the query
+    validation_result = validate_query(query)
+    if not validation_result['valid']:
+        log_with_props(logger, "warning", "Query validation failed",
+                      error=validation_result['reason'],
+                      request_id=request_id)
+        return {
+            "success": False,
+            "answer": None,
+            "error": f"Invalid query: {validation_result['reason']}",
+            "trace_id": request_id
+        }
+    
     try:
-        # Process the query with tracing
-        with log_execution_time(logger, "analysis_processing"):
-            answer = trace_analysis_run(request.query)
+        # Measure execution time
+        start_time = time.time()
         
-        # Extract results
-        final_answer = answer.get('final_answer', 'No answer generated')
+        # Process the query through the agent
+        with log_execution_time(logger, "query_processing"):
+            result = trace_agent_run(query)
+        
+        # Extract the final answer from the result
+        final_answer = result.get('final_answer')
+        
+        # Log success
+        execution_time = time.time() - start_time
+        log_with_props(logger, "info", "Query processed successfully",
+                      execution_time_ms=round(execution_time * 1000, 2),
+                      has_answer=bool(final_answer),
+                      request_id=request_id)
+        
+        # Return the response
+        return {
+            "success": True,
+            "answer": final_answer,
+            "error": None,
+            "trace_id": request_id
+        }
+        
+    except Exception as e:
+        # Log the error
+        log_with_props(logger, "error", "Error processing query",
+                      error=str(e),
+                      request_id=request_id,
+                      exc_info=True)
+        
+        # Return error response
+        return {
+            "success": False,
+            "answer": None,
+            "error": f"Error processing query: {str(e)}",
+            "trace_id": request_id
+        }
+
+@app.post("/analyze", response_model=AnalyzeResponse)
+def handle_analysis(request: AnalyzeRequest):
+    """ Endpoint specifically for analytical queries """
+    query = request.query
+    context = request.context or {}
+    request_id = RequestContext.get_request_id()
+    
+    # Add context to the request context for logging
+    for key, value in context.items():
+        RequestContext.set(key, value)
+    
+    # Log the incoming request
+    log_with_props(logger, "info", "Received analysis request",
+                  query_length=len(query),
+                  query_preview=query[:100] + "..." if len(query) > 100 else query,
+                  context_keys=list(context.keys()),
+                  request_id=request_id)
+    
+    # Validate the query
+    validation_result = validate_query(query)
+    if not validation_result['valid']:
+        log_with_props(logger, "warning", "Analysis query validation failed",
+                      error=validation_result['reason'],
+                      request_id=request_id)
+        return {
+            "success": False,
+            "answer": None,
+            "error": f"Invalid query: {validation_result['reason']}",
+            "trace_id": request_id
+        }
+    
+    try:
+        # Measure execution time
+        start_time = time.time()
+        
+        # Process the query through the analysis agent
+        with log_execution_time(logger, "analysis_processing"):
+            result = trace_analysis_run(query)
+        
+        # Extract the final answer and any chart config from the result
+        final_answer = result.get('final_answer')
+        
+        # Check if the final answer is a widget with chart_config
         chart_config = None
         analysis_metadata = None
         
-        # Extract chart_config from the last analysis result if available
-        if answer.get('analysis_result') and len(answer.get('analysis_result', [])) > 0:
-            last_result = answer['analysis_result'][-1]
-            chart_config = last_result.get('chart_config')
-            analysis_metadata = last_result.get('analysis_data')
+        if isinstance(final_answer, dict) and final_answer.get('type') == 'chart':
+            chart_config = final_answer.get('data')
+            analysis_metadata = final_answer.get('metadata')
         
-        log_with_props(logger, "info", "Analysis request successfully processed",
-                      answer_length=len(str(final_answer)) if final_answer else 0,
-                      has_chart=chart_config is not None)
+        # Log success
+        execution_time = time.time() - start_time
+        log_with_props(logger, "info", "Analysis query processed successfully",
+                      execution_time_ms=round(execution_time * 1000, 2),
+                      has_answer=bool(final_answer),
+                      has_chart=bool(chart_config),
+                      request_id=request_id)
         
-        return AnalyzeResponse(
-            success=True,
-            answer=final_answer,
-            chart_config=chart_config,
-            analysis_metadata=analysis_metadata,
-            trace_id=request_id
-        )
+        # Return the response
+        return {
+            "success": True,
+            "answer": final_answer,
+            "chart_config": chart_config,
+            "analysis_metadata": analysis_metadata,
+            "error": None,
+            "trace_id": request_id
+        }
+        
     except Exception as e:
-        log_with_props(logger, "error", "Error processing analysis request",
+        # Log the error
+        log_with_props(logger, "error", "Error processing analysis query",
                       error=str(e),
-                      query=request.query,
+                      request_id=request_id,
                       exc_info=True)
-        return AnalyzeResponse(
-            success=False,
-            error=str(e),
-            trace_id=request_id
-        )
-
-@app.middleware("http")
-async def add_process_time_header(request: Request, call_next):
-    """Add X-Process-Time header to response for performance monitoring"""
-    start_time = time.time()
-    response = await call_next(request)
-    process_time = time.time() - start_time
-    response.headers["X-Process-Time"] = str(process_time)
-    return response
-
-if __name__ == "__main__":
-    import time
-    import uvicorn
-    logger.info("Starting DataChat Backend API",
-               extra={"props": {"host": "0.0.0.0", "port": 8000}})
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+        
+        # Return error response
+        return {
+            "success": False,
+            "answer": None,
+            "chart_config": None,
+            "analysis_metadata": None,
+            "error": f"Error processing analysis query: {str(e)}",
+            "trace_id": request_id
+        }
