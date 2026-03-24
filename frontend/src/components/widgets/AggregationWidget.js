@@ -9,19 +9,13 @@ import "./AggregationWidget.css";
  * appropriate visual emphasis and contextual information.
  */
 const AggregationWidget = ({ data, metadata = {} }) => {
-  // Log the raw data for debugging
-  console.log("AggregationWidget received data:", data);
-  console.log("AggregationWidget received metadata:", metadata);
-
   // Handle string data (parse if possible)
   let processedData = data;
   if (typeof data === "string") {
     try {
-      console.log("Trying to parse string data in AggregationWidget:", data);
       processedData = JSON.parse(data);
-      console.log("Successfully parsed data:", processedData);
     } catch (e) {
-      console.error("Failed to parse data in AggregationWidget:", e);
+      console.error("AggregationWidget: Failed to parse data:", e.message);
     }
   }
 
@@ -35,15 +29,6 @@ const AggregationWidget = ({ data, metadata = {} }) => {
   } = typeof processedData === "object" && processedData !== null
     ? processedData
     : { value: processedData }; // Handle case where data is just the value
-
-  // Log the extracted properties
-  console.log("AggregationWidget using properties:", {
-    value,
-    label,
-    unit,
-    previousValue,
-    description,
-  });
 
   // Extract metadata with defaults
   const {

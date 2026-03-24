@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Depends
 from json_encoder import CustomJsonEncoder
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -9,6 +9,8 @@ from guardrails_validators import validate_query
 from observability.tracing import trace_agent_run, trace_analysis_run, langfuse
 from observability.logging import get_logger, RequestContext, log_with_props, log_execution_time
 from middleware.logging_middleware import LoggingMiddleware
+from security.auth import get_api_key
+from security.sanitizer import sanitize_for_log
 
 # Setup Logging with our centralized configuration
 logger = get_logger(__name__)
@@ -57,8 +59,9 @@ app.add_middleware(
     allow_credentials=True,
 )
 
+# VULN-009: Bounded query length prevents ReDoS and unbounded LLM cost
 class QueryRequest(BaseModel):
-    query: str
+    query: str = Field(..., min_length=1, max_length=2000, description="Natural language query")
 
 class QueryResponse(BaseModel):
     success: bool = Field(..., description="Indicates if the query was processed successfully.")
@@ -67,7 +70,8 @@ class QueryResponse(BaseModel):
     trace_id: Optional[str] = None
 
 class AnalyzeRequest(BaseModel):
-    query: str
+    # VULN-009: Bounded query length prevents ReDoS and unbounded LLM cost
+    query: str = Field(..., min_length=1, max_length=2000, description="Natural language analysis query")
     context: Optional[Dict[str, Any]] = None
 
 class AnalyzeResponse(BaseModel):
@@ -90,8 +94,11 @@ def health_check():
     logger.debug("Health check endpoint accessed")
     return {"status": "healthy"}
 
+# VULN-003: All data-access endpoints require a valid API key.
+# Set DATACHAT_API_KEY env var to enable key enforcement.
+# When unset the server runs in dev-mode (warning logged on every call).
 @app.post("/query", response_model=QueryResponse)
-def handle_query(request: QueryRequest):
+def handle_query(request: QueryRequest, _key: str = Depends(get_api_key)):
     """ Main endpoint to handle natural language queries """
     query = request.query
     request_id = RequestContext.get_request_id()
@@ -142,30 +149,34 @@ def handle_query(request: QueryRequest):
         }
         
     except Exception as e:
-        # Log the error
+        # VULN-005: Log full error internally; return only a generic message
+        # to the client so that internal stack traces / schema details are
+        # never exposed in API responses.
         log_with_props(logger, "error", "Error processing query",
                       error=str(e),
                       request_id=request_id,
                       exc_info=True)
-        
-        # Return error response
+
         return {
             "success": False,
             "answer": None,
-            "error": f"Error processing query: {str(e)}",
+            "error": "An internal error occurred while processing your query. Please try again.",
             "trace_id": request_id
         }
 
 @app.post("/analyze", response_model=AnalyzeResponse)
-def handle_analysis(request: AnalyzeRequest):
+def handle_analysis(request: AnalyzeRequest, _key: str = Depends(get_api_key)):
     """ Endpoint specifically for analytical queries """
     query = request.query
     context = request.context or {}
     request_id = RequestContext.get_request_id()
-    
-    # Add context to the request context for logging
+
+    # VULN-006: Only allowlisted keys are written to RequestContext.
+    # Values are sanitized to prevent log-injection via crafted context dicts.
+    _ALLOWED_CONTEXT_KEYS = frozenset({"session_id", "user_id", "conversation_id"})
     for key, value in context.items():
-        RequestContext.add_context(key, value)
+        if key in _ALLOWED_CONTEXT_KEYS:
+            RequestContext.add_context(key, sanitize_for_log(str(value)))
     
     # Log the incoming request
     log_with_props(logger, "info", "Received analysis request",
@@ -225,18 +236,18 @@ def handle_analysis(request: AnalyzeRequest):
         }
         
     except Exception as e:
-        # Log the error
+        # VULN-005: Log full error internally; return only a generic message
+        # to the client so that internal details are never exposed.
         log_with_props(logger, "error", "Error processing analysis query",
                       error=str(e),
                       request_id=request_id,
                       exc_info=True)
-        
-        # Return error response
+
         return {
             "success": False,
-            "answer": f"Error: {str(e)}",  # Provide a string for the answer field
+            "answer": "An internal error occurred.",
             "chart_config": None,
             "analysis_metadata": None,
-            "error": f"Error processing analysis query: {str(e)}",
+            "error": "An internal error occurred while processing your analysis. Please try again.",
             "trace_id": request_id
         }

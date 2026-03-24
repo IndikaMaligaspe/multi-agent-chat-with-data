@@ -23,23 +23,17 @@ function App() {
     },
     onResponseReceived: (response) => {
       // Add AI response to the chat when received
-      console.log(
-        "🔄 Response received in App.js, adding to messages:",
-        response,
-      );
       addResponseMessage(response);
     },
     onError: (err) => {
-      console.error("Send message error:", err);
+      console.error("Send message error:", err.message);
     },
   });
   const handleUpdateState = (newState) => {
-    console.log("Widget wishes to update state:", newState);
-    // In a real app, you'd integrate this with your state management\
+    // In a real app, you'd integrate this with your state management
   };
 
   const handleApiCall = (endpoint, data) => {
-    console.log(`Widget making API call to ${endpoint} with data:`, data);
     // In a real app, you'd integrate this with your API service
   };
 

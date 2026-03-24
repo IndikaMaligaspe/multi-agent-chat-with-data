@@ -52,7 +52,7 @@ const ConfirmationWidget = ({ data, metadata = {}, onAction }) => {
 
       setIsConfirmed(true);
     } catch (error) {
-      console.error("Error during confirmation:", error);
+      console.error("Error during confirmation:", error.message);
     } finally {
       setIsProcessing(false);
     }
@@ -75,7 +75,7 @@ const ConfirmationWidget = ({ data, metadata = {}, onAction }) => {
 
       setIsCancelled(true);
     } catch (error) {
-      console.error("Error during cancellation:", error);
+      console.error("Error during cancellation:", error.message);
     } finally {
       setIsProcessing(false);
     }

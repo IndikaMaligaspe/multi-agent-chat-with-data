@@ -1,41 +1,21 @@
 import React from "react";
 
 /**
- * A simple direct renderer for tables without using the widget system
- * This bypasses any potential issues in the widget pipeline
+ * A simple direct renderer for tables without using the widget system.
+ * This bypasses any potential issues in the widget pipeline.
  */
 const DirectTableRenderer = ({ data }) => {
-  console.log("🔍 DIRECT TABLE RENDERER RECEIVED DATA:", data);
-
-  // Extract data safely with enhanced logging
+  // Extract data safely
   const headers = data?.headers || data?.columns || [];
   const rows = data?.rows || [];
-
-  // Additional logging for debugging
-  console.log("🔍 DIRECT TABLE RENDERER DATA TYPE:", typeof data);
-  console.log("🔍 DIRECT TABLE RENDERER DATA KEYS:", Object.keys(data || {}));
-
-  console.log("🔍 DIRECT TABLE RENDERER EXTRACTED:", {
-    headers,
-    rows,
-    headersLength: headers.length,
-    rowsLength: rows.length,
-    firstRow: rows.length > 0 ? rows[0] : null,
-    isFirstRowArray: rows.length > 0 ? Array.isArray(rows[0]) : false,
-    dataKeys: Object.keys(data || {}),
-  });
 
   // Handle stringified JSON data
   if (
     typeof data === "string" &&
     (data.startsWith("{") || data.startsWith("["))
   ) {
-    console.log(
-      "🔍 DIRECT TABLE RENDERER: Attempting to parse stringified JSON data",
-    );
     try {
       const parsedData = JSON.parse(data);
-      // Extract headers and rows from parsed data
       const parsedHeaders =
         parsedData?.headers ||
         parsedData?.columns ||
@@ -46,45 +26,25 @@ const DirectTableRenderer = ({ data }) => {
         parsedData?.rows || (Array.isArray(parsedData) ? parsedData : []);
 
       if (parsedHeaders.length && parsedRows.length) {
-        console.log("🔍 DIRECT TABLE RENDERER: Successfully parsed JSON data");
         return <DirectTableRenderer data={parsedData} />;
       }
     } catch (error) {
       console.error(
-        "🔍 DIRECT TABLE RENDERER: Failed to parse JSON data",
-        error,
+        "DirectTableRenderer: Failed to parse JSON data:",
+        error.message,
       );
-      console.error("🔍 DIRECT TABLE RENDERER: Error details:", {
-        message: error.message,
-        stack: error.stack,
-        name: error.name,
-        data: data,
-      });
     }
   }
 
   // Simple check if we have valid data
   if (!headers.length || !rows.length) {
-    console.warn(
-      "❌ DIRECT TABLE RENDERER: Invalid data - missing headers or rows",
-    );
+    console.warn("DirectTableRenderer: Invalid data — missing headers or rows");
     return (
       <div style={{ padding: "10px", color: "red" }}>
         Invalid table data (missing headers or rows)
       </div>
     );
   }
-
-  console.log("✅ DIRECT TABLE RENDERER: Valid data, rendering table");
-  console.log("📊 DIRECT TABLE RENDERER FINAL DATA:", {
-    headers,
-    headerCount: headers.length,
-    rows,
-    rowCount: rows.length,
-    firstRowSample: rows.length > 0 ? rows[0] : null,
-    firstRowType: rows.length > 0 ? typeof rows[0] : null,
-    firstRowIsArray: rows.length > 0 ? Array.isArray(rows[0]) : null,
-  });
 
   return (
     <div
@@ -99,33 +59,32 @@ const DirectTableRenderer = ({ data }) => {
     >
       <div
         style={{
-          fontSize: "13px",
-          color: "#2e7d32",
-          marginBottom: "8px",
-          fontWeight: "bold",
+          overflowX: "auto",
         }}
       >
-        DIRECT TABLE: {rows.length} rows × {headers.length} columns
-      </div>
-
-      {/* Simple table renderer */}
-      <div style={{ overflowX: "auto" }}>
         <table
           style={{
             width: "100%",
             borderCollapse: "collapse",
-            border: "1px solid #ddd",
+            fontSize: "13px",
+            fontFamily: "monospace",
           }}
         >
           <thead>
-            <tr style={{ backgroundColor: "#f2f2f2" }}>
+            <tr
+              style={{
+                backgroundColor: "#4caf50",
+                color: "white",
+              }}
+            >
               {headers.map((header, index) => (
                 <th
                   key={index}
                   style={{
-                    padding: "8px",
+                    padding: "8px 12px",
                     textAlign: "left",
-                    borderBottom: "2px solid #ddd",
+                    fontWeight: "bold",
+                    whiteSpace: "nowrap",
                   }}
                 >
                   {header}
@@ -138,7 +97,8 @@ const DirectTableRenderer = ({ data }) => {
               <tr
                 key={rowIndex}
                 style={{
-                  backgroundColor: rowIndex % 2 === 0 ? "#ffffff" : "#f9f9f9",
+                  backgroundColor: rowIndex % 2 === 0 ? "white" : "#f0fff0",
+                  borderBottom: "1px solid #c8e6c9",
                 }}
               >
                 {Array.isArray(row)
@@ -146,28 +106,42 @@ const DirectTableRenderer = ({ data }) => {
                       <td
                         key={cellIndex}
                         style={{
-                          padding: "8px",
-                          borderTop: "1px solid #ddd",
+                          padding: "6px 12px",
+                          whiteSpace: "nowrap",
                         }}
                       >
-                        {cell != null ? String(cell) : ""}
+                        {cell !== null && cell !== undefined
+                          ? cell.toString()
+                          : ""}
                       </td>
                     ))
-                  : headers.map((header, headerIndex) => (
+                  : headers.map((header, cellIndex) => (
                       <td
-                        key={headerIndex}
+                        key={cellIndex}
                         style={{
-                          padding: "8px",
-                          borderTop: "1px solid #ddd",
+                          padding: "6px 12px",
+                          whiteSpace: "nowrap",
                         }}
                       >
-                        {row[header] != null ? String(row[header]) : ""}
+                        {row[header] !== null && row[header] !== undefined
+                          ? row[header].toString()
+                          : ""}
                       </td>
                     ))}
               </tr>
             ))}
           </tbody>
         </table>
+      </div>
+      <div
+        style={{
+          marginTop: "8px",
+          fontSize: "12px",
+          color: "#666",
+          textAlign: "right",
+        }}
+      >
+        {rows.length} row{rows.length !== 1 ? "s" : ""}
       </div>
     </div>
   );

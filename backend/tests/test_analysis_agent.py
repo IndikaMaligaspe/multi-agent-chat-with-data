@@ -549,5 +549,11 @@ class TestAnalysisAgent:
             # Check the response
             data = response.json()
             assert data['success'] is False
-            assert "Test error" in data['error']
+            # VULN-005 fix: the API must NOT expose raw exception messages to
+            # callers.  Assert a generic error is returned instead.
+            assert data['error'] is not None
+            assert len(data['error']) > 0
+            assert "Test error" not in data['error'], (
+                "Raw exception message must never be returned to API clients"
+            )
             assert 'trace_id' in data

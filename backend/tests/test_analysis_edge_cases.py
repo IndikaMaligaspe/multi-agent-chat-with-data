@@ -623,7 +623,13 @@ class TestAnalysisEdgeCases:
             # Check the response
             data = response.json()
             assert data['success'] is False
-            assert data['error'] == "Test error"
+            # VULN-005 fix: raw exception messages must never be returned to
+            # API clients.  Verify that a non-empty generic message is used.
+            assert data['error'] is not None
+            assert len(data['error']) > 0
+            assert "Test error" not in data['error'], (
+                "Raw exception message must never be returned to API clients"
+            )
     
     def test_ambiguous_query_routing(self):
         """Test routing of ambiguous queries: router always returns a valid intent"""

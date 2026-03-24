@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from "react";
 import PropTypes from "prop-types";
-import "./TableWidget.css"; // We'll create this CSS file later
+import "./TableWidget.css";
 
 /**
  * TableWidget - Displays tabular data with sorting and pagination
@@ -14,44 +14,20 @@ import "./TableWidget.css"; // We'll create this CSS file later
  * - Accessibility features
  */
 const TableWidget = ({ data, metadata = {}, onAction }) => {
-  // Debug - Log the props received by TableWidget with component start marker
-  console.log("🔶 TABLE WIDGET COMPONENT RENDERING START 🔶");
-  console.log("TableWidget received data:", data);
-  console.log("TableWidget received metadata:", metadata);
-
-  // Debug-specific marker for the rendering process
-  console.log("🔵 TABLE WIDGET RENDER CALLED - Component lifecycle checkpoint");
-
   // Extract data from props - handle both direct data and nested data structure
   let columns = [];
   let rows = [];
-
-  console.log("TableWidget detailed data structure analysis:", {
-    dataType: typeof data,
-    isArray: Array.isArray(data),
-    hasColumns: data && data.columns,
-    hasRows: data && data.rows,
-    hasHeaders: data && data.headers,
-    dataKeys: data ? Object.keys(data) : [],
-    metadata: metadata ? Object.keys(metadata) : [],
-    widgetType: metadata?.widgetType || "unknown",
-    transition: metadata?.widgetTransition
-      ? `${metadata.widgetTransition.from} -> ${metadata.widgetTransition.to}`
-      : "none",
-  });
 
   if (data) {
     // Check if data follows the backend structure with nested columns and rows
     if (data.columns && data.rows) {
       columns = data.columns;
       rows = data.rows;
-      console.log("Using columns and rows from data object");
     }
     // Also check for headers field which might be an alias for columns
     else if (data.headers && data.rows) {
       columns = data.headers;
       rows = data.rows;
-      console.log("Using headers and rows from data object");
     }
     // If data itself is an array of objects, extract columns from first item
     else if (
@@ -61,15 +37,10 @@ const TableWidget = ({ data, metadata = {}, onAction }) => {
     ) {
       rows = data;
       columns = Object.keys(data[0]);
-      console.log("Extracted columns from array of objects");
     }
   }
 
   const memoizedRows = useMemo(() => rows, [rows]);
-
-  // Debug - Log extracted columns and rows
-  console.log("TableWidget extracted columns:", columns);
-  console.log("TableWidget extracted rows:", memoizedRows);
 
   // Extract metadata with defaults
   const {
@@ -108,19 +79,16 @@ const TableWidget = ({ data, metadata = {}, onAction }) => {
 
   // Get sorted data
   const sortedData = useMemo(() => {
-    // Return original data if sorting is disabled or no sort key
     if (!sortable || !sortConfig.key) {
       return memoizedRows;
     }
 
     return [...memoizedRows].sort((a, b) => {
-      // Handle null/undefined values
       if (a[sortConfig.key] == null)
         return sortConfig.direction === "ascending" ? -1 : 1;
       if (b[sortConfig.key] == null)
         return sortConfig.direction === "ascending" ? 1 : -1;
 
-      // Compare based on data type
       if (typeof a[sortConfig.key] === "string") {
         return sortConfig.direction === "ascending"
           ? a[sortConfig.key].localeCompare(b[sortConfig.key])
@@ -154,7 +122,6 @@ const TableWidget = ({ data, metadata = {}, onAction }) => {
     if (newPage < 1 || newPage > totalPages) return;
     setCurrentPage(newPage);
 
-    // Notify parent of pagination change if callback provided
     if (onAction) {
       onAction("pagination", {
         page: newPage,
@@ -197,46 +164,17 @@ const TableWidget = ({ data, metadata = {}, onAction }) => {
     }
   };
 
-  // Debug - Check empty state conditions with detailed info
-  console.log("🔴 Empty state check - columns length:", columns.length);
-  console.log("🔴 Empty state check - rows length:", memoizedRows.length);
-  console.log("🔴 Empty state check - columns content:", columns);
-  console.log(
-    "🔴 Empty state check - first few rows:",
-    memoizedRows.slice(0, 2),
-  );
-
   // Empty state
   if (!columns.length || !memoizedRows.length) {
     console.warn(
-      "⚠️ TableWidget rendering EMPTY STATE due to missing columns or rows",
+      "TableWidget: rendering empty state — missing columns or rows",
     );
-    console.log("Empty state reason:", {
-      noColumns: !columns.length,
-      noRows: !memoizedRows.length,
-      columnsType: typeof columns,
-      rowsType: typeof memoizedRows,
-    });
     return (
       <div className="table-widget table-empty-state">
         <div className="empty-message">{emptyStateMessage}</div>
       </div>
     );
   }
-
-  console.log(
-    "✅ TableWidget passed empty state check, proceeding to render table",
-  );
-
-  // Add final rendering log
-  console.log("🟢 TABLE WIDGET FINAL RENDERING with:", {
-    columnCount: columns.length,
-    rowCount: paginatedData.length,
-    title: title || "No title",
-    sortable,
-    paginationEnabled,
-    tableClasses,
-  });
 
   return (
     <div className="table-widget-container">

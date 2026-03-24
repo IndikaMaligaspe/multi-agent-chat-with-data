@@ -43,27 +43,15 @@ const useSendMessage = ({
       setError(null);
       setLastQuery(query);
 
-      // Add debug logging to trace request flow
-      console.log(`[DEBUG] Sending new query to server: "${query}"`);
-
       try {
         // Determine current widget type for transition tracking
         let previousWidgetType = null;
         if (getCurrentWidgetType) {
-          // If a function was provided to get current widget type, use it
           previousWidgetType = getCurrentWidgetType();
         } else if (lastWidgetType) {
-          // Otherwise use the stored last widget type
           previousWidgetType = lastWidgetType;
         } else if (lastResponse?.answer?.metadata?.widgetType) {
-          // Or extract from the last response if available
           previousWidgetType = lastResponse.answer.metadata.widgetType;
-        }
-
-        if (previousWidgetType) {
-          console.log(
-            `Current widget type before query: ${previousWidgetType}`,
-          );
         }
 
         // Call onMessageSent callback if provided
@@ -85,104 +73,27 @@ const useSendMessage = ({
         const requestOptions = {
           additionalData: {
             ...(options.additionalData || {}),
-            _timestamp: timestamp, // Add timestamp to force cache busting
+            _timestamp: timestamp,
           },
           headers: {
             ...(options.headers || {}),
-            "Cache-Control": "no-cache, no-store", // Prevent browser caching
+            "Cache-Control": "no-cache, no-store",
           },
-          previousWidgetType: previousWidgetType, // Pass current widget type for transition tracking
-          forceRefresh: true, // Add flag to indicate this should be a fresh request
+          previousWidgetType: previousWidgetType,
+          forceRefresh: true,
         };
 
         // Send the query to the appropriate API endpoint
-        console.log(`[DEBUG] Making API request with timestamp: ${timestamp}`);
-        console.log(
-          `[DEBUG] Using ${isAnalyticsQuery ? "analyze" : "query"} endpoint`,
-        );
-
         const response = isAnalyticsQuery
           ? await analyzeQuery(query, options.context || {}, requestOptions)
           : await sendQuery(query, requestOptions);
 
-        console.log(`[DEBUG] Received response from server:`, response);
-
         // Extract and store the new widget type for future transitions
         if (response?.answer?.metadata?.widgetType) {
           setLastWidgetType(response.answer.metadata.widgetType);
-          console.log(
-            `New widget type: ${response.answer.metadata.widgetType}`,
-          );
-
-          // Enhanced debugging after widget type detection
-          console.log(
-            "🔍 DETAILED RESPONSE ANALYSIS AFTER WIDGET TYPE DETECTION:",
-          );
-          console.log("response.answer structure:", {
-            hasData: !!response.answer.data,
-            dataType: typeof response.answer.data,
-            dataKeys: response.answer.data
-              ? Object.keys(response.answer.data)
-              : [],
-            metadataKeys: response.answer.metadata
-              ? Object.keys(response.answer.metadata)
-              : [],
-            type: response.answer.type || "undefined",
-            widgetType: response.answer.metadata?.widgetType || "undefined",
-            fullResponse: response,
-            fullAnswerObject: response.answer,
-            fullDataObject: response.answer.data,
-            fullMetadataObject: response.answer.metadata,
-          });
-
-          // Log the full response structure for debugging
-          console.log(
-            "🔍 FULL RESPONSE STRUCTURE:",
-            JSON.stringify(response, null, 2),
-          );
-
-          // Log widget-specific details
-          if (response.answer.metadata?.widgetType === "table") {
-            console.log("📊 TABLE WIDGET DATA STRUCTURE:");
-            console.log("- Has columns:", !!response.answer.data?.columns);
-            console.log("- Has rows:", !!response.answer.data?.rows);
-            console.log("- Has headers:", !!response.answer.data?.headers);
-            console.log(
-              "- Row count:",
-              response.answer.data?.rows?.length || 0,
-            );
-            console.log(
-              "- Column count:",
-              response.answer.data?.columns?.length || 0,
-            );
-            console.log(
-              "- First row:",
-              response.answer.data?.rows?.[0] || "none",
-            );
-          } else if (response.answer.metadata?.widgetType === "chart") {
-            console.log("📈 CHART WIDGET DATA STRUCTURE:");
-            console.log("- Has data array:", !!response.answer.data?.data);
-            console.log("- Has layout:", !!response.answer.data?.layout);
-            console.log("- Has title:", !!response.answer.data?.title);
-            console.log(
-              "- Has fallback table:",
-              !!response.answer.data?.fallback_table,
-            );
-            console.log(
-              "- Data traces count:",
-              response.answer.data?.data?.length || 0,
-            );
-            console.log(
-              "- First trace type:",
-              response.answer.data?.data?.[0]?.type || "none",
-            );
-          }
 
           // Force explicitly set the type field if it's missing
           if (response.answer.metadata?.widgetType && !response.answer.type) {
-            console.log(
-              "⚠️ TYPE FIELD MISSING - Adding explicit type from metadata",
-            );
             response.answer.type = response.answer.metadata.widgetType;
           }
 
@@ -191,17 +102,13 @@ const useSendMessage = ({
             response.answer.metadata?.widgetType === "table" &&
             response.answer.data
           ) {
-            console.log("⚙️ APPLYING FINAL TABLE DATA STRUCTURE FIXES:");
-
             // Ensure both columns and headers properties exist
             if (response.answer.data.columns && !response.answer.data.headers) {
-              console.log("- Adding headers field based on columns");
               response.answer.data.headers = response.answer.data.columns;
             } else if (
               !response.answer.data.columns &&
               response.answer.data.headers
             ) {
-              console.log("- Adding columns field based on headers");
               response.answer.data.columns = response.answer.data.headers;
             }
 
@@ -214,9 +121,6 @@ const useSendMessage = ({
                 ? response.answer.data.rows[0].length
                 : Object.keys(response.answer.data.rows[0]).length;
 
-              console.log(
-                `- Generating column headers for ${firstRowLength} columns`,
-              );
               const generatedHeaders = Array.from(
                 { length: firstRowLength },
                 (_, i) => `Column ${i + 1}`,
@@ -225,23 +129,6 @@ const useSendMessage = ({
               response.answer.data.columns = generatedHeaders;
               response.answer.data.headers = generatedHeaders;
             }
-
-            console.log("📊 FINAL TABLE DATA STRUCTURE:", {
-              type: response.answer.type,
-              rows: response.answer.data.rows?.length || 0,
-              columns: response.answer.data.columns?.length || 0,
-              headers: response.answer.data.headers?.length || 0,
-            });
-          }
-
-          // Log if a transition occurred
-          if (
-            previousWidgetType &&
-            previousWidgetType !== response.answer.metadata.widgetType
-          ) {
-            console.log(
-              `Widget transition: ${previousWidgetType} -> ${response.answer.metadata.widgetType}`,
-            );
           }
         }
 
@@ -256,21 +143,12 @@ const useSendMessage = ({
 
         return response;
       } catch (err) {
-        console.error("Error sending message:", err);
-        console.error("Error details:", {
-          message: err.message,
-          stack: err.stack,
-          name: err.name,
-          query: query,
-          options: options,
-          lastWidgetType: lastWidgetType,
-          timestamp: new Date().toISOString(),
-        });
+        // VULN-010: Only log the error message, not query/options/stack
+        console.error("Error sending message:", err.message);
 
         setError(err);
         setIsLoading(false);
 
-        // Call onError callback if provided
         if (onError) {
           onError(err, query, options);
         }
@@ -316,7 +194,6 @@ const useSendMessage = ({
    */
   const sendAnalyticsQuery = useCallback(
     async (query, context = {}, options = {}) => {
-      // Use the main sendMessage function with analytics flag
       return sendMessage(query, {
         ...options,
         isAnalyticsQuery: true,

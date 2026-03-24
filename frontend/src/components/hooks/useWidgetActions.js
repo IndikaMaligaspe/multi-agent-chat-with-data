@@ -143,7 +143,6 @@ const useWidgetActions = ({
   const updateWidgetType = useCallback(
     (widgetType) => {
       if (widgetType && widgetType !== lastWidgetType) {
-        console.log(`Updating widget type in useWidgetActions: ${widgetType}`);
         setLastWidgetType(widgetType);
       }
     },
@@ -155,12 +154,6 @@ const useWidgetActions = ({
    */
   const handleAction = useCallback(
     (actionType, data, namespace = null) => {
-      console.log(
-        `Widget action: ${actionType}`,
-        data,
-        namespace ? `(namespace: ${namespace})` : "",
-      );
-
       // If the action context includes widget type information, update our state
       if (data._widgetContext?.widgetType) {
         updateWidgetType(data._widgetContext.widgetType);

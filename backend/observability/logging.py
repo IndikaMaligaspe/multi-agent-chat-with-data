@@ -13,6 +13,7 @@ import logging
 import sys
 import time
 import uuid
+from contextvars import ContextVar
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
 import os
@@ -31,85 +32,111 @@ LOG_LEVELS = {
 ENV = os.getenv("ENVIRONMENT", "development")
 DEFAULT_LOG_LEVEL = LOG_LEVELS.get(ENV, logging.INFO)
 
-# Context for tracking request information across the application
+# ---------------------------------------------------------------------------
+# Per-request context storage using contextvars (VULN-001 fix)
+#
+# Previously these were class-level variables, which are GLOBAL state shared
+# across all concurrent async tasks and threads in a uvicorn worker process.
+# Under concurrent load, request A could overwrite request B's IDs mid-flight,
+# causing cross-request data leakage in logs and Langfuse traces.
+#
+# contextvars.ContextVar provides per-task isolated storage that is
+# automatically inherited by child tasks and reset when a task completes,
+# making it safe for asyncio + ThreadPoolExecutor workloads.
+# ---------------------------------------------------------------------------
+_request_id_ctx: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
+_user_id_ctx: ContextVar[Optional[str]] = ContextVar("user_id", default=None)
+_session_id_ctx: ContextVar[Optional[str]] = ContextVar("session_id", default=None)
+# Use a tuple (immutable) as default to prevent shared mutable state bugs
+_additional_context_ctx: ContextVar[Dict[str, Any]] = ContextVar(
+    "additional_context", default={}
+)
+
+
 class RequestContext:
     """
-    Thread-local storage for request context information.
-    Maintains correlation IDs and other metadata across the application.
+    Per-request context backed by ``contextvars.ContextVar``.
+
+    Each async task (HTTP request) has its own isolated copy of all values.
+    Concurrent requests cannot read or overwrite each other's context,
+    eliminating the cross-request data-leakage race condition that existed
+    when class-level variables (global state) were used.
     """
-    _request_id = None
-    _user_id = None
-    _session_id = None
-    _additional_context = {}
 
     @classmethod
     def set_request_id(cls, request_id: Optional[str] = None) -> str:
-        """
-        Set the current request ID or generate a new one.
-        
-        Args:
-            request_id: Optional existing request ID to use
-            
+        """Set the current request ID or generate a new UUID.
+
         Returns:
-            The request ID that was set
+            The request ID that was set.
         """
-        cls._request_id = request_id or str(uuid.uuid4())
-        return cls._request_id
+        rid = request_id or str(uuid.uuid4())
+        _request_id_ctx.set(rid)
+        return rid
 
     @classmethod
     def get_request_id(cls) -> Optional[str]:
-        """Get the current request ID."""
-        return cls._request_id
-    
+        """Return the current task's request ID."""
+        return _request_id_ctx.get()
+
     @classmethod
     def set_user_id(cls, user_id: str) -> None:
-        """Set the current user ID."""
-        cls._user_id = user_id
-        
+        """Store the current user ID in this task's context."""
+        _user_id_ctx.set(user_id)
+
     @classmethod
     def get_user_id(cls) -> Optional[str]:
-        """Get the current user ID."""
-        return cls._user_id
-    
+        """Return the current task's user ID."""
+        return _user_id_ctx.get()
+
     @classmethod
     def set_session_id(cls, session_id: str) -> None:
-        """Set the current session ID."""
-        cls._session_id = session_id
-        
+        """Store the current session ID in this task's context."""
+        _session_id_ctx.set(session_id)
+
     @classmethod
     def get_session_id(cls) -> Optional[str]:
-        """Get the current session ID."""
-        return cls._session_id
-    
+        """Return the current task's session ID."""
+        return _session_id_ctx.get()
+
     @classmethod
     def add_context(cls, key: str, value: Any) -> None:
-        """Add a key-value pair to the context."""
-        cls._additional_context[key] = value
-        
+        """Add a key-value pair to the additional context dictionary.
+
+        Creates a *new* dict on every write so that the ContextVar holds
+        an immutable snapshot — preventing accidental mutation of the
+        shared default ``{}`` object across tasks.
+        """
+        current = _additional_context_ctx.get()
+        _additional_context_ctx.set({**current, key: value})
+
     @classmethod
     def get_context(cls, key: str) -> Any:
-        """Get a value from the context by key."""
-        return cls._additional_context.get(key)
-    
+        """Retrieve a value from the additional context by key."""
+        return _additional_context_ctx.get().get(key)
+
     @classmethod
     def get_all_context(cls) -> Dict[str, Any]:
-        """Get all context data including IDs."""
-        context = cls._additional_context.copy()
-        if cls._request_id:
-            context["request_id"] = cls._request_id
-        if cls._user_id:
-            context["user_id"] = cls._user_id
-        if cls._session_id:
-            context["session_id"] = cls._session_id
+        """Return a merged snapshot of all context data for this task."""
+        context: Dict[str, Any] = dict(_additional_context_ctx.get())
+        request_id = _request_id_ctx.get()
+        user_id = _user_id_ctx.get()
+        session_id = _session_id_ctx.get()
+        if request_id:
+            context["request_id"] = request_id
+        if user_id:
+            context["user_id"] = user_id
+        if session_id:
+            context["session_id"] = session_id
         return context
-    
+
     @classmethod
     def clear(cls) -> None:
-        """Clear all context data."""
-        cls._request_id = None
-        cls._user_id = None
-        cls._session_id = None
-        cls._additional_context = {}
+        """Reset all context values for the current task."""
+        _request_id_ctx.set(None)
+        _user_id_ctx.set(None)
+        _session_id_ctx.set(None)
+        _additional_context_ctx.set({})
 
 
 # Custom JSON Formatter

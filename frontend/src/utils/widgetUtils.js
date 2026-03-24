@@ -319,21 +319,13 @@ export const shouldReplaceWidget = (
   newWidget,
   options = {},
 ) => {
-  console.log("[DEBUG] Evaluating widget replacement:", {
-    existing: existingWidget ? existingWidget.type : "none",
-    new: newWidget ? newWidget.type : "none",
-    options,
-  });
-
   // If no existing widget, always show the new widget
   if (!existingWidget) {
-    console.log("[DEBUG] No existing widget, showing new widget");
     return true;
   }
 
   // If this is fresh data from a forced refresh, always replace
   if (newWidget.metadata && newWidget.metadata.freshData) {
-    console.log("[DEBUG] Fresh data detected, forcing widget replacement");
     return true;
   }
 
@@ -343,30 +335,22 @@ export const shouldReplaceWidget = (
     newWidget.widgetId &&
     existingWidget.widgetId === newWidget.widgetId
   ) {
-    console.log("[DEBUG] Matching widget IDs, replacing widget");
     return true;
   }
 
   // Check if this is a continuation of the same data
   if (options.isSameQuery) {
-    console.log("[DEBUG] Same query detected, updating with latest data");
     // For the same query, always update with latest data
     return true;
   }
 
   // Check if forceRefresh flag is set
   if (options.forceRefresh) {
-    console.log("[DEBUG] Force refresh flag set, replacing widget");
     return true;
   }
 
   // Different widget types should be evaluated based on context
   if (existingWidget.type !== newWidget.type) {
-    console.log("[DEBUG] Different widget types detected", {
-      existing: existingWidget.type,
-      new: newWidget.type,
-    });
-
     // If transitioning from a simpler widget type (like aggregation)
     // to a more detailed one (like table or chart), allow the replacement
     if (
@@ -378,7 +362,6 @@ export const shouldReplaceWidget = (
         )) ||
       (existingWidget.type === "table" && newWidget.type === "chart")
     ) {
-      console.log("[DEBUG] Allowing transition to more detailed widget");
       return true;
     }
   }
@@ -389,14 +372,11 @@ export const shouldReplaceWidget = (
     (!existingWidget.refreshTimestamp ||
       newWidget.refreshTimestamp > existingWidget.refreshTimestamp)
   ) {
-    console.log("[DEBUG] Newer refresh timestamp detected, replacing widget");
     return true;
   }
 
   // By default, different queries should show different widgets
-  const result = options.forceReplace || false;
-  console.log("[DEBUG] Widget replacement decision:", result);
-  return result;
+  return options.forceReplace || false;
 };
 
 /**

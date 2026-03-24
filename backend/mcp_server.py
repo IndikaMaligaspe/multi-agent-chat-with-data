@@ -8,6 +8,7 @@ import json
 from decimal import Decimal
 from dotenv import load_dotenv
 from observability.logging import get_logger, log_with_props, log_execution_time, RequestContext
+from security.sql_validator import is_select_only, validate_table_name
 from widget_formatter import DateTimeEncoder
 
 # Initialize logger
@@ -166,6 +167,22 @@ class ChatWithDataMCPServer:
                     "error": "Database connection unavailable"}
 
         try:
+            # VULN-002: Enforce read-only database access before executing
+            # LLM-generated SQL.  This is a defence-in-depth layer; the primary
+            # protection is the DB user having only SELECT privileges.
+            valid, reason = is_select_only(query)
+            if not valid:
+                log_with_props(logger, "warning",
+                               "Blocked non-SELECT SQL query from execution",
+                               reason=reason,
+                               query_type=query_type,
+                               request_id=request_id)
+                return {
+                    "success": False,
+                    "data": None,
+                    "error": "Only read-only queries are permitted.",
+                }
+
             cursor = conn.cursor(dictionary=True)
 
             with log_execution_time(logger, "db_query_execution"):
@@ -255,8 +272,22 @@ class ChatWithDataMCPServer:
         try:
             with log_execution_time(logger, "get_schema_execution"):
                 if table_name:
+                    # VULN-002: Validate table name before interpolating it into
+                    # the DESCRIBE statement to prevent SQL injection via
+                    # LLM-generated identifier values.
+                    valid, reason = validate_table_name(table_name)
+                    if not valid:
+                        log_with_props(logger, "warning",
+                                       "Blocked DESCRIBE with invalid table name",
+                                       table=table_name,
+                                       reason=reason,
+                                       request_id=request_id)
+                        return {
+                            "success": False,
+                            "error": "Invalid table name.",
+                        }
                     cursor = conn.cursor(dictionary=True)
-                    cursor.execute(f"DESCRIBE {table_name}")
+                    cursor.execute(f"DESCRIBE {table_name.strip()}")
                     schema = cursor.fetchall()
 
                     # Serialize schema to handle datetime objects if present

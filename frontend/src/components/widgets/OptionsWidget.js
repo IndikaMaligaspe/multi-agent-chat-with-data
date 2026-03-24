@@ -112,7 +112,7 @@ const OptionsWidget = ({ data, metadata = {}, onAction }) => {
 
       setIsSubmitted(true);
     } catch (error) {
-      console.error("Error during option submission:", error);
+      console.error("Error during option submission:", error.message);
     } finally {
       setIsProcessing(false);
     }
@@ -134,7 +134,7 @@ const OptionsWidget = ({ data, metadata = {}, onAction }) => {
 
       setIsCancelled(true);
     } catch (error) {
-      console.error("Error during option cancellation:", error);
+      console.error("Error during option cancellation:", error.message);
     } finally {
       setIsProcessing(false);
     }

@@ -47,11 +47,12 @@ class TestWorkflowV2:
         # Create a mock agent class
         mock_agent_cls = MagicMock(return_value=mock_agent)
         
-        # Mock the AgentRegistry.get method
-        with patch('agents.registry.AgentRegistry.get', return_value=mock_agent_cls):
+        # Patch get_instance (the method supervisor_node calls first) so the
+        # warmed-up real agent is not used during this unit test.
+        with patch('agents.registry.AgentRegistry.get_instance', return_value=mock_agent):
             # Import supervisor_node here to use the patched AgentRegistry
             from graph.nodes.supervisor_node import supervisor_node
-            
+
             # Call supervisor_node directly
             result = supervisor_node(initial_state)
             
@@ -104,11 +105,12 @@ class TestWorkflowV2:
         # Create a mock agent class
         mock_agent_cls = MagicMock(return_value=mock_agent)
         
-        # Mock the AgentRegistry.get method
-        with patch('agents.registry.AgentRegistry.get', return_value=mock_agent_cls):
+        # Patch get_instance (the method supervisor_node calls first) so the
+        # warmed-up real agent is not used during this unit test.
+        with patch('agents.registry.AgentRegistry.get_instance', return_value=mock_agent):
             # Import supervisor_node here to use the patched AgentRegistry
             from graph.nodes.supervisor_node import supervisor_node
-            
+
             # Call supervisor_node directly
             result = supervisor_node(initial_state)
             
